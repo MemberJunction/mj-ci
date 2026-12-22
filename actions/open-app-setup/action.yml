@@ -1,0 +1,196 @@
+name: Open App Setup
+description: >-
+  Unified CI setup for MemberJunction Open Apps — Node, pnpm store cache, next/published mode
+  selection, strict dist-manifest.json MJ + sibling artifact hydration, and optional read-only
+  SIBLING_READ_APP_* credential support for non-public sibling cloning.
+
+inputs:
+  github-token:
+    description: Token used to read MJ and sibling workflow runs and download dist artifacts.
+    default: ${{ github.token }}
+  node-version:
+    description: Node.js version to install.
+    default: '24'
+  pnpm-version:
+    description: pnpm version to install when missing.
+    default: '10.33.0'
+  published-install:
+    description: Install command for published mode (release PRs, main, lts/* lines).
+    default: pnpm install --frozen-lockfile
+  mode:
+    description: Install mode — auto (from event/branch), next, or published.
+    default: auto
+  hydrate-siblings:
+    description: Attempt strict dist-manifest.json hydration for upstream sibling *-dist artifacts in next mode.
+    default: 'true'
+  mj-branch:
+    description: MJ branch to pair with in next mode (defaults to next).
+    default: next
+  sibling-read-app-id:
+    description: >-
+      Optional. Read-only GitHub App ID (contents: read, actions: read) used to clone non-public
+      upstream sibling repos or download their *-dist artifacts. Never use the release App here.
+    default: ''
+  sibling-read-app-private-key:
+    description: >-
+      Optional. Private key paired with sibling-read-app-id for the separate read-only clone App.
+      Must only be passed on same-repository PRs (never forks) or trusted non-PR runs.
+    default: ''
+
+outputs:
+  mode:
+    description: The install mode that ran — next or published.
+    value: ${{ steps.mode.outputs.mode }}
+  mj-sha:
+    description: Resolved MemberJunction commit SHA (next mode only).
+    value: ${{ steps.prepare.outputs.mj-sha }}
+  mj-dir:
+    description: Path to checked-out MemberJunction workspace member (next mode only).
+    value: ${{ steps.prepare.outputs.mj-dir }}
+  hydrated-siblings:
+    description: Comma-separated list of sibling repos hydrated from *-dist artifacts.
+    value: ${{ steps.artifact.outputs.hydrated-siblings }}
+
+runs:
+  using: composite
+  steps:
+    - name: Choose install mode
+      id: mode
+      shell: bash
+      env:
+        MODE: ${{ inputs.mode }}
+        EVENT: ${{ github.event_name }}
+        BASE_REF: ${{ github.base_ref }}
+        REF: ${{ github.ref }}
+      run: |
+        mode="$MODE"
+        if [ "$mode" = auto ]; then
+          if [ "$EVENT" = pull_request ] && [ "$BASE_REF" = next ]; then
+            mode=next
+          elif [ "$EVENT" != pull_request ] && [ "$EVENT" != pull_request_target ] && [ "$REF" = refs/heads/next ]; then
+            mode=next
+          else
+            mode=published
+          fi
+        fi
+        case "$mode" in
+          next|published) ;;
+          *) echo "::error::open-app-setup: unknown mode '$mode'"; exit 1 ;;
+        esac
+        echo "mode=$mode" >> "$GITHUB_OUTPUT"
+        echo "open-app-setup mode: $mode"
+
+    - name: Setup pnpm
+      uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+      with:
+        version: ${{ inputs.pnpm-version }}
+
+    - name: Setup Node.js
+      uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      with:
+        node-version: ${{ inputs.node-version }}
+
+    - name: Compute content-addressed pnpm store key
+      id: store_key
+      shell: bash
+      run: |
+        PNPM_STORE_PATH="$(pnpm store path --silent)"
+        echo "path=${PNPM_STORE_PATH}" >> "$GITHUB_OUTPUT"
+        if [ -f pnpm-lock.yaml ] && [ -f "$GITHUB_ACTION_PATH/../../scripts/store-key.mjs" ]; then
+          KEY_HASH="$(node "$GITHUB_ACTION_PATH/../../scripts/store-key.mjs")"
+        elif [ -f pnpm-lock.yaml ]; then
+          KEY_HASH="$(sha256sum pnpm-lock.yaml | awk '{print $1}')"
+        else
+          KEY_HASH="no-lockfile"
+        fi
+        echo "key=pnpm-store-v1-${{ runner.os }}-node${{ inputs.node-version }}-${KEY_HASH}" >> "$GITHUB_OUTPUT"
+
+    - name: Restore pnpm store cache
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+      with:
+        path: ${{ steps.store_key.outputs.path }}
+        key: ${{ steps.store_key.outputs.key }}
+        restore-keys: |
+          pnpm-store-v1-${{ runner.os }}-node${{ inputs.node-version }}-
+
+    - name: Install committed lockfile (published mode)
+      if: steps.mode.outputs.mode == 'published'
+      shell: bash
+      run: ${{ inputs.published-install }}
+
+    - name: Mint read-only sibling clone token
+      id: sibling-token
+      if: >-
+        steps.mode.outputs.mode == 'next'
+        && inputs.sibling-read-app-id != ''
+        && inputs.sibling-read-app-private-key != ''
+        && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+      uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+      with:
+        app-id: ${{ inputs.sibling-read-app-id }}
+        private-key: ${{ inputs.sibling-read-app-private-key }}
+        owner: MemberJunction
+        permission-contents: read
+        permission-actions: read
+
+    - name: Clone MJ and sibling apps, generate workspace
+      id: prepare
+      if: steps.mode.outputs.mode == 'next'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ steps.sibling-token.outputs.token || inputs.github-token }}
+        SIBLING_TOKEN: ${{ steps.sibling-token.outputs.token }}
+        MJ_BRANCH: ${{ inputs.mj-branch }}
+      run: node "$GITHUB_ACTION_PATH/mj-next-workspace.mjs" prepare
+
+    - name: Install generated workspace
+      if: steps.mode.outputs.mode == 'next'
+      shell: bash
+      run: node "$GITHUB_ACTION_PATH/mj-next-workspace.mjs" install
+
+    - name: Hydrate MJ and upstream sibling dist artifacts (strict dist-manifest.json matching)
+      id: artifact
+      if: steps.mode.outputs.mode == 'next'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ steps.sibling-token.outputs.token || inputs.github-token }}
+        HYDRATE_SIBLINGS: ${{ inputs.hydrate-siblings }}
+        EXPECTED_NODE_MAJOR: ${{ inputs.node-version }}
+      run: node "$GITHUB_ACTION_PATH/mj-next-workspace.mjs" fetch-dist
+
+    - name: Restore cached MJ fallback build
+      id: cache
+      if: steps.mode.outputs.mode == 'next' && steps.artifact.outputs.found != 'true'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+      with:
+        path: ${{ runner.temp }}/mj-dist-cache
+        key: ${{ steps.prepare.outputs.dist-key }}
+
+    - name: Build MJ (if needed) and unhydrated sibling apps
+      id: build
+      if: steps.mode.outputs.mode == 'next'
+      shell: bash
+      env:
+        MJ_DIST_READY: ${{ steps.artifact.outputs.found == 'true' }}
+        HYDRATED_SIBLINGS: ${{ steps.artifact.outputs.hydrated-siblings }}
+        MJ_DIST_CACHE: ${{ runner.temp }}/mj-dist-cache
+      run: node "$GITHUB_ACTION_PATH/mj-next-workspace.mjs" build
+
+    - name: Save cached MJ fallback build (trusted non-PR only)
+      if: >-
+        steps.mode.outputs.mode == 'next'
+        && steps.build.outputs.built-mj == 'true'
+        && github.event_name != 'pull_request'
+        && github.event_name != 'pull_request_target'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+      with:
+        path: ${{ runner.temp }}/mj-dist-cache
+        key: ${{ steps.prepare.outputs.dist-key }}
+
+    - name: Save pnpm store cache (trusted non-PR only)
+      if: github.event_name != 'pull_request' && github.event_name != 'pull_request_target'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+      continue-on-error: true
+      with:
+        path: ${{ steps.store_key.outputs.path }}
+        key: ${{ steps.store_key.outputs.key }}

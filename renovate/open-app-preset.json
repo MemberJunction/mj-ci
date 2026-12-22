@@ -1,0 +1,66 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "description": [
+    "Shared Renovate preset for MemberJunction Open Apps consuming MemberJunction/mj-ci.",
+    "Extends MJ's dependency-security policy (3-day minimumReleaseAge, tiering, PR gate).",
+    "Pilot soak note: roll out new mj-ci release tags to bizapps-common -> bizapps-tasks -> bizapps-accounting first and let them soak before bumping the rest of the estate.",
+    "No auto-merge is ever permitted on bumps touching publish/release workflows or actions."
+  ],
+  "extends": [
+    "local>MemberJunction/MJ//renovate/default"
+  ],
+  "baseBranchPatterns": [
+    "next",
+    "/^lts\\/\\d+\\.\\d+$/"
+  ],
+  "packageRules": [
+    {
+      "description": "Pin all GitHub Actions and reusable workflows to immutable 40-char commit SHAs.",
+      "matchManagers": ["github-actions"],
+      "rangeStrategy": "pin"
+    },
+    {
+      "description": "Never auto-merge mj-ci updates touching publish or release workflows/actions. Human review required after pilot soak.",
+      "matchManagers": ["github-actions"],
+      "matchPackageNames": [
+        "MemberJunction/mj-ci",
+        "MemberJunction/mj-ci/actions/publish-open-app",
+        "MemberJunction/mj-ci/.github/workflows/reusable-version.yml",
+        "MemberJunction/mj-ci/.github/workflows/reusable-release-readiness.yml",
+        "MemberJunction/mj-ci/.github/workflows/reusable-cut-release.yml",
+        "MemberJunction/mj-ci/.github/workflows/reusable-backport.yml"
+      ],
+      "matchFileNames": [
+        ".github/workflows/publish.yml",
+        ".github/workflows/version.yml",
+        ".github/workflows/release*.yml",
+        ".github/workflows/backport.yml"
+      ],
+      "groupName": "mj-ci (release & publish — manual approval required)",
+      "automerge": false,
+      "rebaseWhen": "conflicted",
+      "labels": ["dependencies", "ci", "deps:tier-1"],
+      "prBodyNotes": [
+        "**Manual approval required:** This update touches publish or release CI in `MemberJunction/mj-ci`. Confirm the tag has completed its pilot soak (`bizapps-common` -> `bizapps-tasks` -> `bizapps-accounting`) before merging."
+      ]
+    },
+    {
+      "description": "Group non-release mj-ci bumps separately; manual approval on lts/* branches.",
+      "matchManagers": ["github-actions"],
+      "matchPackageNames": ["MemberJunction/mj-ci", "MemberJunction/mj-ci/**"],
+      "groupName": "mj-ci (checks & build)",
+      "automerge": false,
+      "rebaseWhen": "conflicted",
+      "labels": ["dependencies", "ci", "deps:tier-1"],
+      "prBodyNotes": [
+        "**Pilot soak note:** Verify this `mj-ci` SHA has soaked green on pilot repositories before merging."
+      ]
+    },
+    {
+      "description": "LTS branches never auto-merge any dependency or workflow bump.",
+      "matchBaseBranches": ["/^lts\\/\\d+\\.\\d+$/"],
+      "automerge": false,
+      "rebaseWhen": "conflicted"
+    }
+  ]
+}

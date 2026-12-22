@@ -1,0 +1,21 @@
+{
+  "name": "@memberjunction/mj-ci",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Shared reusable GitHub Actions workflows, composite actions, and CI guards for MemberJunction Open Apps",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/MemberJunction/mj-ci.git"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "check:inner-pins": "node scripts/check-inner-action-pins.mjs",
+    "check:turbo-coverage": "node scripts/check-turbo-cache-coverage.mjs",
+    "check:app-key-isolation": "node scripts/check-app-key-isolation.mjs",
+    "test:unit": "node --test __tests__/*.test.mjs",
+    "test": "npm run check:inner-pins && npm run check:turbo-coverage && npm run check:app-key-isolation && npm run test:unit"
+  }
+}

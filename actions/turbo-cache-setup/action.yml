@@ -1,0 +1,55 @@
+name: Turbo Cache Setup
+description: >-
+  Preflights Turbo remote-cache configuration and restores read-only GitHub Actions cache seeds
+  (turbo-v1 and turbo-test-v1). Remote cache credentials are NEVER accepted on pull_request or
+  pull_request_target events — callers must pass already-gated values from trusted runs only.
+
+inputs:
+  turbo-cache-dir:
+    description: Repo-relative Turbo local cache directory.
+    default: .turbo/cache
+  restore-test-seed:
+    description: Whether to restore the read-only turbo-test-v1 GHA seed.
+    default: 'true'
+
+runs:
+  using: composite
+  steps:
+    - name: Verify Turbo remote-cache configuration
+      shell: bash
+      run: node "$GITHUB_ACTION_PATH/../../scripts/check-turbo-cache-env.mjs"
+
+    - name: Export Turbo local cache directory
+      shell: bash
+      env:
+        CACHE_DIR: ${{ inputs.turbo-cache-dir }}
+      run: echo "TURBO_CACHE_DIR=${CACHE_DIR}" >> "$GITHUB_ENV"
+
+    - name: Restore read-only turbo-v1 build seed
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+      with:
+        path: ${{ inputs.turbo-cache-dir }}
+        key: turbo-v1-${{ runner.os }}-${{ github.event.pull_request.base.sha || github.sha }}
+        restore-keys: |
+          turbo-v1-${{ runner.os }}-
+
+    - name: Restore read-only turbo-test-v1 seed
+      if: inputs.restore-test-seed == 'true'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+      with:
+        path: .turbo/test-seed
+        key: turbo-test-v1-${{ runner.os }}-${{ github.event.pull_request.base.sha || github.sha }}
+        restore-keys: |
+          turbo-test-v1-${{ runner.os }}-
+
+    - name: Merge read-only test seed into local Turbo cache
+      if: inputs.restore-test-seed == 'true'
+      shell: bash
+      env:
+        CACHE_DIR: ${{ inputs.turbo-cache-dir }}
+      run: |
+        mkdir -p "${CACHE_DIR}"
+        if [ -d .turbo/test-seed ]; then
+          cp -rn .turbo/test-seed/. "${CACHE_DIR}/" 2>/dev/null || true
+          rm -rf .turbo/test-seed
+        fi

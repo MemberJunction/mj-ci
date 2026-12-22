@@ -1,0 +1,251 @@
+name: Publish Open App (Clean Build + npm OIDC)
+description: >-
+  Compiles fresh from source with NO remote cache and NO hydrated dist/, publishes packages via
+  npm OIDC trusted publishing, verifies dist-tags, pushes the release tag, and optionally opens/merges
+  the back-merge and next changeset cleanup PRs. Run inside the caller's own .github/workflows/publish.yml job.
+
+inputs:
+  dist-tag:
+    description: npm dist-tag to publish under (e.g. latest, lts-6.2).
+    required: true
+  line:
+    description: Release line key (e.g. 6.3, 6.2).
+    required: true
+  back-merge-branch:
+    description: Optional branch to carry the release bump back to (e.g. next or lts/6.3).
+    default: ''
+  node-version:
+    description: Node.js version to install.
+    default: '24'
+  pnpm-version:
+    description: pnpm version to install.
+    default: '10.33.0'
+  build-command:
+    description: Clean build command executed from source.
+    default: pnpm run build:packages
+  version-package-path:
+    description: Path to package.json carrying the authoritative release version.
+    default: packages/Entities/package.json
+  release-app-client-id:
+    description: Optional GitHub App client ID used to open/merge back-merge and next-cleanup PRs after publish.
+    default: ''
+  release-app-private-key:
+    description: Optional GitHub App private key paired with release-app-client-id (caller supplies from release-ops env).
+    default: ''
+
+outputs:
+  released:
+    description: Whether new packages were published ('true' or 'false').
+    value: ${{ steps.tag.outputs.released }}
+  version:
+    description: Released version tag (e.g. v7.0.3).
+    value: ${{ steps.tag.outputs.version }}
+  published-count:
+    description: Number of packages published by changeset publish.
+    value: ${{ steps.publish.outputs.count }}
+
+runs:
+  using: composite
+  steps:
+    - name: Setup pnpm
+      uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+      with:
+        version: ${{ inputs.pnpm-version }}
+
+    - name: Setup Node.js
+      uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      with:
+        node-version: ${{ inputs.node-version }}
+        cache: pnpm
+        cache-dependency-path: pnpm-lock.yaml
+
+    - name: Validate lockfile case-sensitivity and package metadata
+      shell: bash
+      run: |
+        [ -x ./.github/scripts/validate-package-lock-case.sh ] && ./.github/scripts/validate-package-lock-case.sh || true
+        [ -x ./.github/scripts/validate-migration-filenames.sh ] && ./.github/scripts/validate-migration-filenames.sh || true
+
+    - name: Install dependencies (frozen lockfile, clean)
+      shell: bash
+      run: pnpm install --frozen-lockfile
+
+    - name: Validate packages exist on npm and declare repository/files
+      shell: bash
+      run: |
+        [ -x ./.github/scripts/validate-npm-packages.sh ] && ./.github/scripts/validate-npm-packages.sh || true
+        [ -x ./.github/scripts/validate-package-repository.sh ] && ./.github/scripts/validate-package-repository.sh || true
+        [ -x ./.github/scripts/validate-package-files.sh ] && ./.github/scripts/validate-package-files.sh || true
+
+    - name: Refuse to publish with pending changesets
+      shell: bash
+      run: |
+        PENDING=$(find .changeset -name "*.md" -not -name "README.md" 2>/dev/null | wc -l | tr -d ' ')
+        if [ "$PENDING" -ne 0 ]; then
+          echo "::error::$PENDING changeset(s) are still pending on $GITHUB_REF_NAME. Merge the Version Packages PR first."
+          exit 1
+        fi
+        echo "No pending changesets — committed versions are authoritative."
+
+    # Clean-build invariant: NO remote cache, NO hydrated dist/, all TURBO_* env cleared.
+    - name: Clean build from source (no remote cache, no hydrated dist)
+      shell: bash
+      env:
+        TURBO_TOKEN: ''
+        TURBO_TEAM: ''
+        TURBO_API: ''
+        TURBO_REMOTE_CACHE_SIGNATURE_KEY: ''
+        TURBO_FORCE: 'true'
+        BUILD_CMD: ${{ inputs.build-command }}
+      run: |
+        unset TURBO_TOKEN TURBO_TEAM TURBO_API TURBO_REMOTE_CACHE_SIGNATURE_KEY
+        eval "$BUILD_CMD"
+
+    - name: Configure git identity
+      shell: bash
+      run: |
+        git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+        git config --global user.name "github-actions[bot]"
+
+    - name: Publish to npm via OIDC trusted publishing
+      id: publish
+      shell: bash
+      env:
+        DIST_TAG: ${{ inputs.dist-tag }}
+      run: |
+        set -o pipefail
+        pnpm exec changeset publish --tag "$DIST_TAG" 2>&1 | tee /tmp/publish.log
+        PUBLISHED=$(grep -c '^ *🦋 *New tag:' /tmp/publish.log || true)
+        echo "count=$PUBLISHED" >> "$GITHUB_OUTPUT"
+        echo "Packages published: $PUBLISHED"
+
+    - name: Tag the release
+      id: tag
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        VERSION_PKG: ${{ inputs.version-package-path }}
+        PUBLISHED: ${{ steps.publish.outputs.count }}
+      run: |
+        VERSION="v$(jq -r .version "$VERSION_PKG")"
+        REPO_URL="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}"
+        TAG_EXISTED=false
+        if git ls-remote --exit-code --tags "$REPO_URL" "refs/tags/$VERSION" >/dev/null 2>&1; then
+          TAG_EXISTED=true
+        fi
+        if [ "$PUBLISHED" -eq 0 ]; then
+          if [ "$TAG_EXISTED" != "true" ]; then
+            echo "::error::Published 0 packages and $VERSION is not tagged — commit reached release branch without a version bump."
+            exit 1
+          fi
+          git fetch --no-tags "$REPO_URL" "refs/tags/$VERSION:refs/tags/$VERSION" 2>/dev/null || true
+          if ! git diff --quiet "$VERSION" HEAD -- packages/; then
+            echo "::error::$VERSION is already tagged and on npm, but packages/ changed since $VERSION."
+            exit 1
+          fi
+          echo "released=false" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "## Nothing published — $VERSION is already on npm" >> "$GITHUB_STEP_SUMMARY"
+          exit 0
+        fi
+        if [ "$TAG_EXISTED" != "true" ]; then
+          git tag "$VERSION"
+          git push "$REPO_URL" "refs/tags/$VERSION"
+        fi
+        echo "released=true" >> "$GITHUB_OUTPUT"
+        echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+        echo "## Released $VERSION ($PUBLISHED package(s))" >> "$GITHUB_STEP_SUMMARY"
+
+    - name: Verify npm dist-tag
+      if: steps.tag.outputs.released == 'true'
+      shell: bash
+      env:
+        DIST_TAG: ${{ inputs.dist-tag }}
+        VERSION: ${{ steps.tag.outputs.version }}
+      run: |
+        set -euo pipefail
+        WANT="${VERSION#v}"
+        DEADLINE=$((SECONDS + 600))
+        for pkg in $(jq -r 'select(.private != true) | .name' packages/*/package.json); do
+          GOT=""
+          while :; do
+            GOT=$(npm view --prefer-online "$pkg" "dist-tags.$DIST_TAG" 2>/dev/null || true)
+            [ "$GOT" = "$WANT" ] && break
+            [ "$SECONDS" -ge "$DEADLINE" ] && break
+            sleep 10
+          done
+          if [ "$GOT" != "$WANT" ]; then
+            echo "::error::$pkg dist-tag $DIST_TAG is '$GOT', expected $WANT."
+            exit 1
+          fi
+          echo "$pkg@$DIST_TAG = $WANT"
+        done
+
+    - name: Mint release App token after publish (never live during build/install)
+      id: app-token
+      if: >-
+        steps.tag.outputs.released == 'true'
+        && inputs.release-app-client-id != ''
+        && inputs.release-app-private-key != ''
+      uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+      with:
+        client-id: ${{ inputs.release-app-client-id }}
+        private-key: ${{ inputs.release-app-private-key }}
+
+    - name: Open and merge release back-merge PR
+      if: >-
+        steps.tag.outputs.released == 'true'
+        && inputs.back-merge-branch != ''
+        && steps.app-token.outputs.token != ''
+      shell: bash
+      env:
+        GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        VERSION: ${{ steps.tag.outputs.version }}
+        LINE_BRANCH: ${{ inputs.back-merge-branch }}
+      run: |
+        set -euo pipefail
+        BRANCH="release-back-merge/$VERSION"
+        git push "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}" "HEAD:refs/heads/$BRANCH"
+        PR_URL=$(gh pr create --base "$LINE_BRANCH" --head "$BRANCH" \
+          --title "chore(release): carry $VERSION back to $LINE_BRANCH" \
+          --body "Carries $VERSION bump, CHANGELOGs, mj-app.json sync, and lockfile back to $LINE_BRANCH." || true)
+        if [ -z "${PR_URL:-}" ] || ! gh pr merge "$PR_URL" --merge --delete-branch; then
+          echo "::error::$VERSION published, but back-merge PR failed (${PR_URL:-none})."
+          exit 1
+        fi
+        echo "Back-merge: $PR_URL" >> "$GITHUB_STEP_SUMMARY"
+
+    - name: Remove consumed changesets from next
+      if: steps.tag.outputs.released == 'true' && steps.app-token.outputs.token != ''
+      shell: bash
+      env:
+        GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        VERSION: ${{ steps.tag.outputs.version }}
+        LINE: ${{ inputs.line }}
+      run: |
+        set -euo pipefail
+        REPO_URL="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}"
+        git fetch --no-tags "$REPO_URL" next:refs/remotes/origin/next
+        CONSUMED=()
+        while IFS= read -r f; do
+          case "$f" in *.md) ;; *) continue ;; esac
+          [ "$(basename "$f")" = "README.md" ] && continue
+          [ -e "$f" ] && continue
+          [ -n "$(git log -1 --full-history --format=%H --diff-filter=A HEAD -- "$f")" ] && CONSUMED+=("$f")
+        done < <(git ls-tree -r --name-only origin/next -- .changeset/)
+        if [ "${#CONSUMED[@]}" -eq 0 ]; then
+          echo "No changeset on next was consumed by $VERSION"
+          exit 0
+        fi
+        BRANCH="release-changesets/$VERSION-$LINE"
+        git checkout -q -B "$BRANCH" origin/next
+        git rm -q -- "${CONSUMED[@]}"
+        git commit -q -m "chore(release): drop changesets released in $VERSION ($LINE line)"
+        git push "$REPO_URL" "HEAD:refs/heads/$BRANCH"
+        PR_URL=$(gh pr create --base next --head "$BRANCH" \
+          --title "chore(release): drop changesets released in $VERSION" \
+          --body "$VERSION ($LINE line) released these changesets; removing from next." || true)
+        if [ -z "${PR_URL:-}" ] || ! gh pr merge "$PR_URL" --merge --delete-branch; then
+          echo "::error::$VERSION published, but next changeset cleanup PR failed (${PR_URL:-none})."
+          exit 1
+        fi
+        echo "Next cleanup: $PR_URL" >> "$GITHUB_STEP_SUMMARY"
