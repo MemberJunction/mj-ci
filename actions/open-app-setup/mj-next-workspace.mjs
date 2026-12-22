@@ -302,6 +302,11 @@ async function generate() {
     AssertAppPackageNamesUnique(members);
     const rootPkg = BuildRootPackageJson(path.basename(parentDir), members);
     for (const conflict of rootPkg.Conflicts ?? []) log(`devDependency conflict on ${conflict.Package}`);
+    const overrides = rootPkg.PnpmSettings?.overrides ?? {};
+    dropPlatformBindingPins(overrides);
+    dropOlderMajorPins(overrides);
+    preferMjResolutions(members, overrides);
+    pinLockstepFamilies(members, overrides);
     const files = [
         { Name: 'pnpm-workspace.yaml', Content: BuildWorkspaceYaml(members, rootPkg.PnpmSettings) },
         { Name: '.npmrc', Content: BuildNpmrc() },
@@ -309,6 +314,204 @@ async function generate() {
     ];
     const result = WriteWorkspaceFiles(parentDir, files, true);
     log(`wrote ${result.Written.join(', ')} at ${parentDir}`);
+}
+
+/**
+ * Platform binaries (rollup's, esbuild's, swc's ...) must be the exact version of the package that
+ * loads them. One workspace-wide pin taken from a lockfile hands rollup 4.57 a 4.17 parser, and
+ * pkgroll / Vitest builds fail with "ast.body is not iterable" or "Unknown invoke error".
+ */
+const PLATFORM_BINDING =
+    /^(@rollup\/rollup-|@esbuild\/|@rolldown\/binding-|@swc\/core-|lightningcss-|@img\/sharp-|@parcel\/watcher-|@lmdb\/lmdb-|@nx\/nx-|@oxc-[a-z-]+\/binding-|@biomejs\/cli-|turbo-(linux|darwin|windows)-)/;
+
+export function dropPlatformBindingPins(overrides) {
+    const dropped = Object.keys(overrides).filter((key) => PLATFORM_BINDING.test(key) && !key.includes('>'));
+    for (const key of dropped) delete overrides[key];
+    if (dropped.length > 0) log(`dropped ${dropped.length} platform-binding pins: ${dropped.join(', ')}`);
+    return dropped;
+}
+
+/**
+ * For a package resolved in two majors the generator pins each one (e.g. `@types/express@^4` and
+ * `@types/express@^5`, or `vitest@^3` and `vitest@^4`). pnpm applies a `name@^old` selector to any
+ * dependency whose range intersects it — including `*`. Keep only the newest major pin.
+ */
+export function dropOlderMajorPins(overrides) {
+    const byName = new Map();
+    for (const key of Object.keys(overrides)) {
+        const match = /^(@?[^@>]+)@\^(\d+)$/.exec(key);
+        if (!match) continue;
+        const [, name, major] = match;
+        if (!byName.has(name)) byName.set(name, []);
+        byName.get(name).push({ key, major: Number(major) });
+    }
+    const dropped = [];
+    for (const keys of byName.values()) {
+        if (keys.length < 2) continue;
+        const newest = Math.max(...keys.map((k) => k.major));
+        for (const { key, major } of keys) {
+            if (major === newest) continue;
+            delete overrides[key];
+            dropped.push(key);
+        }
+    }
+    if (dropped.length > 0) log(`dropped ${dropped.length} older-major pins: ${dropped.join(', ')}`);
+    return dropped;
+}
+
+/**
+ * Where MJ and an app's committed lockfiles resolve the same tool to different versions in one
+ * major, the generator pins the newest (e.g. rollup 4.62 from apps over MJ's 4.57). CI builds MJ
+ * from source, so MJ's resolution wins whenever it satisfies every range a member declares;
+ * otherwise the generator's pin stands (with member-scoped `owner>name` exceptions when needed).
+ */
+export function preferMjResolutions(members, overrides, repoParentDir = parentDir) {
+    const mj = members.find((m) => m.Name === 'MJ');
+    const resolutions = mj?.Lockfile?.Resolutions;
+    if (!Array.isArray(resolutions)) return [];
+    const mjVersions = new Map();
+    for (const entry of resolutions) {
+        if (!mjVersions.has(entry.Name)) mjVersions.set(entry.Name, new Set());
+        mjVersions.get(entry.Name).add(entry.Version);
+    }
+    const declared = declaredRanges(members, repoParentDir);
+    const changed = [];
+    for (const [key, pinned] of Object.entries(overrides)) {
+        const match = /^(@?[^@>]+)(?:@\^(\d+))?$/.exec(key);
+        if (!match || typeof pinned !== 'string' || !/^\d+\.\d+\.\d+/.test(pinned)) continue;
+        const [, name] = match;
+        const major = pinned.split('.')[0];
+        const candidates = [...(mjVersions.get(name) ?? [])].filter((v) => v.split('.')[0] === major && v !== pinned);
+        if (candidates.length !== 1 || mjVersions.get(name).has(pinned)) continue;
+        const mjVersion = candidates[0];
+        const unmet = (declared.get(name) ?? []).filter((d) => !satisfies(mjVersion, d.range));
+        if (unmet.some((d) => !d.owner || !satisfies(pinned, d.range))) continue;
+        overrides[key] = mjVersion;
+        for (const d of unmet) overrides[`${d.owner}>${name}`] = pinned;
+        changed.push(
+            `${key} ${pinned} -> ${mjVersion}${unmet.length > 0 ? ` (kept ${pinned} for ${unmet.map((d) => d.owner).join(', ')})` : ''}`,
+        );
+    }
+    if (changed.length > 0) log(`kept MJ's lockfile resolution for ${changed.length}: ${changed.join(', ')}`);
+    return changed;
+}
+
+/**
+ * Pin undeclared lockstep family packages (`name-*` or same npm scope) matching a pinned package's
+ * version in MJ's lockfile so e.g. `parse5-sax-parser` does not float past `parse5`.
+ */
+export function pinLockstepFamilies(members, overrides, repoParentDir = parentDir) {
+    const mj = members.find((m) => m.Name === 'MJ');
+    const resolutions = mj?.Lockfile?.Resolutions;
+    if (!Array.isArray(resolutions)) return [];
+    const versions = new Map();
+    for (const entry of resolutions) {
+        if (!versions.has(entry.Name)) versions.set(entry.Name, new Set());
+        versions.get(entry.Name).add(entry.Version);
+    }
+    const declared = declaredRanges(members, repoParentDir);
+    const pinned = new Map();
+    for (const [key, value] of Object.entries(overrides)) {
+        const name = /^(@?[^@>]+)(?:@\^\d+)?$/.exec(key)?.[1];
+        if (name && typeof value === 'string' && /^\d+\.\d+\.\d+/.test(value)) pinned.set(name, value);
+    }
+    const added = [];
+    for (const [name, set] of versions) {
+        if (
+            set.size !== 1 ||
+            declared.has(name) ||
+            pinned.has(name) ||
+            PLATFORM_BINDING.test(name) ||
+            name.startsWith('@memberjunction/')
+        ) {
+            continue;
+        }
+        const [version] = set;
+        for (const [pinnedName, pinnedVersion] of pinned) {
+            if (pinnedVersion !== version || !sameFamily(name, pinnedName)) continue;
+            overrides[`${name}@${majorRange(version)}`] = version;
+            added.push(`${name}@${version}`);
+            break;
+        }
+    }
+    if (added.length > 0) log(`pinned ${added.length} lockstep packages with their family: ${added.join(', ')}`);
+    return added;
+}
+
+function majorRange(version) {
+    const [major, minor] = version.split('.');
+    return major === '0' ? `~0.${minor}` : `^${major}`;
+}
+
+function sameFamily(name, pinnedName) {
+    if (name.startsWith(`${pinnedName}-`)) return true;
+    const scope = (n) => (n.startsWith('@') ? n.split('/')[0] : null);
+    return scope(name) !== null && scope(name) === scope(pinnedName);
+}
+
+function declaredRanges(members, repoParentDir = parentDir) {
+    const ranges = new Map();
+    for (const member of members) {
+        const manifests = [
+            readJsonIfExists(path.join(repoParentDir, member.Name, 'package.json')),
+            ...(member.Packages ?? []).map((p) => p.PackageJson),
+        ];
+        for (const manifest of manifests) {
+            for (const deps of [
+                manifest?.dependencies,
+                manifest?.devDependencies,
+                manifest?.peerDependencies,
+                manifest?.optionalDependencies,
+            ]) {
+                for (const [name, range] of Object.entries(deps ?? {})) {
+                    if (!ranges.has(name)) ranges.set(name, []);
+                    ranges.get(name).push({ range, owner: manifest?.name });
+                }
+            }
+        }
+    }
+    return ranges;
+}
+
+function satisfies(version, range) {
+    const v = parseVersion(version);
+    if (!v) return false;
+    return range
+        .split('||')
+        .some((alt) =>
+            alt
+                .trim()
+                .split(/\s+/)
+                .every((part) => satisfiesPart(v, part)),
+        );
+}
+
+function satisfiesPart(v, part) {
+    if (part === '*' || part === 'x' || part === '' || part === 'latest') return true;
+    const m = /^(\^|~|>=|<=|>|<|=)?v?(\d+)(?:\.(\d+|x|\*))?(?:\.(\d+|x|\*))?(-[0-9A-Za-z.-]+)?$/.exec(part);
+    if (!m) return false;
+    const [, op = '', maj, min = 'x', pat = 'x'] = m;
+    const lo = [Number(maj), min === 'x' || min === '*' ? 0 : Number(min), pat === 'x' || pat === '*' ? 0 : Number(pat)];
+    const cmp = compareTriples(v, lo);
+    if (op === '>=') return cmp >= 0;
+    if (op === '>') return cmp > 0;
+    if (op === '<') return cmp < 0;
+    if (op === '<=') return cmp <= 0;
+    if (op === '^') {
+        return cmp >= 0 && (lo[0] > 0 ? v[0] === lo[0] : lo[1] > 0 ? v[0] === 0 && v[1] === lo[1] : v[0] === 0 && v[1] === 0 && v[2] === lo[2]);
+    }
+    if (op === '~' || min === 'x' || pat === 'x') return cmp >= 0 && v[0] === lo[0] && (min === 'x' && op !== '~' ? true : v[1] === lo[1]);
+    return cmp === 0;
+}
+
+function parseVersion(version) {
+    const m = /^(\d+)\.(\d+)\.(\d+)/.exec(version);
+    return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;
+}
+
+function compareTriples(a, b) {
+    for (let i = 0; i < 3; i++) if (a[i] !== b[i]) return a[i] - b[i];
+    return 0;
 }
 
 function withOwnAppGlobs(members, { LoadRepo, ParseWorkspacePackagesGlobs, SelectAppGlobs }) {
@@ -385,7 +588,24 @@ export function collectMjClosureHint(repoDirs = [appDir]) {
 }
 
 function install() {
-    run('pnpm', ['install', '--no-frozen-lockfile'], { cwd: parentDir });
+    const logFile = path.join(process.env.RUNNER_TEMP || parentDir, 'mj-next-install.log');
+    const result = spawnSync('bash', ['-c', `set -o pipefail; pnpm install --no-frozen-lockfile 2>&1 | tee "${logFile}"`], {
+        cwd: parentDir,
+        stdio: 'inherit',
+    });
+    if (result.status === 0) return;
+    const failedMember = memberLifecycleFailure(readFileSync(logFile, 'utf8'));
+    if (!failedMember) fail(`pnpm install exited ${result.status}`);
+    // A workspace member's own install-time script can need MJ's dist/, which does not exist until
+    // the build step. Dependencies' scripts have already run; finish linking without lifecycle scripts.
+    log(`${failedMember} failed at install time, before MJ is built; finishing the install without lifecycle scripts`);
+    run('pnpm', ['install', '--no-frozen-lockfile', '--offline', '--ignore-scripts'], { cwd: parentDir });
+}
+
+export function memberLifecycleFailure(output) {
+    const match = /^(\S+) (preinstall|install|postinstall|prepare): Failed$/m.exec(output.replace(/\x1b\[[0-9;]*m/g, ''));
+    if (!match || match[1].includes('node_modules')) return null;
+    return `${match[1]} (${match[2]})`;
 }
 
 function relink() {

@@ -124,7 +124,8 @@ runs:
       run: |
         set -o pipefail
         pnpm exec changeset publish --tag "$DIST_TAG" 2>&1 | tee /tmp/publish.log
-        PUBLISHED=$(grep -c '^ *🦋 *New tag:' /tmp/publish.log || true)
+        # Matches both @changesets/cli v2 ("  🦋  New tag:") and v3 ("New tag:").
+        PUBLISHED=$(grep -cE '^ *(🦋 *)?New tag:' /tmp/publish.log || true)
         echo "count=$PUBLISHED" >> "$GITHUB_OUTPUT"
         echo "Packages published: $PUBLISHED"
 
