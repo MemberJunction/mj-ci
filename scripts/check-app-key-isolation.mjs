@@ -87,7 +87,7 @@ export function findDevAuthConfigViolations(relPath, text) {
     const isDeployable =
         /^Dockerfile(\.|$)/i.test(base) ||
         /^docker-compose\.prod/i.test(base) ||
-        /\/(helm|k8s|kubernetes|charts)\//i.test(relPath) ||
+        /(?:^|\/)(helm|k8s|kubernetes|charts)\//i.test(relPath) ||
         /\.prod\.env$/i.test(base);
     if (!isDeployable) return [];
     const violations = [];
