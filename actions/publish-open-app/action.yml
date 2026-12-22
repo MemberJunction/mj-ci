@@ -62,8 +62,12 @@ runs:
     - name: Validate lockfile case-sensitivity and package metadata
       shell: bash
       run: |
-        [ -x ./.github/scripts/validate-package-lock-case.sh ] && ./.github/scripts/validate-package-lock-case.sh || true
-        [ -x ./.github/scripts/validate-migration-filenames.sh ] && ./.github/scripts/validate-migration-filenames.sh || true
+        if [ -x ./.github/scripts/validate-package-lock-case.sh ]; then
+          ./.github/scripts/validate-package-lock-case.sh
+        fi
+        if [ -x ./.github/scripts/validate-migration-filenames.sh ]; then
+          ./.github/scripts/validate-migration-filenames.sh
+        fi
 
     - name: Install dependencies (frozen lockfile, clean)
       shell: bash
@@ -72,9 +76,15 @@ runs:
     - name: Validate packages exist on npm and declare repository/files
       shell: bash
       run: |
-        [ -x ./.github/scripts/validate-npm-packages.sh ] && ./.github/scripts/validate-npm-packages.sh || true
-        [ -x ./.github/scripts/validate-package-repository.sh ] && ./.github/scripts/validate-package-repository.sh || true
-        [ -x ./.github/scripts/validate-package-files.sh ] && ./.github/scripts/validate-package-files.sh || true
+        if [ -x ./.github/scripts/validate-npm-packages.sh ]; then
+          ./.github/scripts/validate-npm-packages.sh
+        fi
+        if [ -x ./.github/scripts/validate-package-repository.sh ]; then
+          ./.github/scripts/validate-package-repository.sh
+        fi
+        if [ -x ./.github/scripts/validate-package-files.sh ]; then
+          ./.github/scripts/validate-package-files.sh
+        fi
 
     - name: Refuse to publish with pending changesets
       shell: bash
@@ -190,6 +200,18 @@ runs:
       with:
         client-id: ${{ inputs.release-app-client-id }}
         private-key: ${{ inputs.release-app-private-key }}
+
+    - name: Fail if post-publish App token is missing after releasing packages
+      if: >-
+        steps.tag.outputs.released == 'true'
+        && steps.app-token.outputs.token == ''
+      shell: bash
+      env:
+        VERSION: ${{ steps.tag.outputs.version }}
+        BACK_MERGE: ${{ inputs.back-merge-branch }}
+      run: |
+        echo "::error::$VERSION was published to npm, but release-app-client-id / release-app-private-key did not mint a token (back-merge target: '${BACK_MERGE:-none}'). Back-merge and next changeset cleanup MUST NOT be skipped silently."
+        exit 1
 
     - name: Open and merge release back-merge PR
       if: >-

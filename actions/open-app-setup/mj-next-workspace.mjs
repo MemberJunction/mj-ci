@@ -164,6 +164,45 @@ function findRunFor(repo, workflow, sha) {
     }
 }
 
+function findCandidateRunIds(repo, artifactName, sha) {
+    const ids = [];
+    const seen = new Set();
+    const pushId = (id) => {
+        const s = String(id ?? '').trim();
+        if (s && !seen.has(s)) {
+            seen.add(s);
+            ids.push(s);
+        }
+    };
+    try {
+        const raw = capture('gh', [
+            'api',
+            `repos/${repo}/actions/artifacts?name=${encodeURIComponent(artifactName)}&per_page=30`,
+        ]);
+        const parsed = JSON.parse(raw);
+        for (const art of parsed?.artifacts ?? []) {
+            if (art?.expired) continue;
+            if (art?.workflow_run?.head_sha === sha && art?.workflow_run?.id) {
+                pushId(art.workflow_run.id);
+            }
+        }
+    } catch {
+        // Fall through to workflow run lookups.
+    }
+    for (const wf of ['build.yml', 'ci.yml']) {
+        pushId(findRunFor(repo, wf, sha));
+    }
+    return ids;
+}
+
+export function formatUpstreamSiblingsMap(siblingsEntries) {
+    const map = {};
+    for (const [, s] of siblingsEntries) {
+        if (s?.repo && s?.sha) map[s.repo] = s.sha;
+    }
+    return map;
+}
+
 function lsRemote(url, ref) {
     const line = capture('git', ['ls-remote', url, `refs/heads/${ref}`]);
     const sha = line.split(/\s+/)[0];
@@ -300,10 +339,12 @@ function prepare() {
     const siblings = cloneSiblings();
     generateWorkspace();
     const nodeMajor = Number(process.versions.node.split('.')[0]);
+    const upstreamSiblingsMap = formatUpstreamSiblingsMap([...siblings.entries()]);
+    const siblingDirs = [...siblings.keys()].map((dirName) => path.join(parentDir, dirName));
     const distKey = buildFallbackDistKey({
         nodeMajor,
         mjSha: mj.sha,
-        closurePackageNames: collectMjClosureHint(),
+        closurePackageNames: collectMjClosureHint([appDir, ...siblingDirs]),
     });
     writeFileSync(
         stateFile,
@@ -312,6 +353,7 @@ function prepare() {
     setOutput('mj-dir', mjDir);
     setOutput('mj-sha', mj.sha);
     setOutput('dist-key', distKey);
+    setOutput('upstream-siblings-json', JSON.stringify(upstreamSiblingsMap));
     summary(
         [
             '### Built against MemberJunction `next`',
@@ -322,7 +364,7 @@ function prepare() {
     );
 }
 
-function collectMjClosureHint() {
+export function collectMjClosureHint(repoDirs = [appDir]) {
     const names = new Set();
     const scanDir = (root) => {
         const pkgsDir = path.join(root, 'packages');
@@ -338,7 +380,7 @@ function collectMjClosureHint() {
             }
         }
     };
-    scanDir(appDir);
+    for (const dir of repoDirs) scanDir(dir);
     return [...names].sort();
 }
 
@@ -413,25 +455,30 @@ function fetchDist() {
     if (process.env.HYDRATE_SIBLINGS === 'true' && state.siblings) {
         const shaByRepo = Object.fromEntries(Object.values(state.siblings).map((s) => [s.repo, s.sha]));
         for (const [dirName, sib] of Object.entries(state.siblings)) {
-            const sibRunId = findRunFor(sib.repo, 'ci.yml', sib.sha) || findRunFor(sib.repo, 'build.yml', sib.sha);
+            const artifactName = `${sib.shortName}-dist`;
+            const candidateRunIds = findCandidateRunIds(sib.repo, artifactName, sib.sha);
             const expectedUpstream = {};
             for (const depRepo of sib.directDeps ?? []) {
                 if (shaByRepo[depRepo]) expectedUpstream[depRepo] = shaByRepo[depRepo];
             }
-            const ok = tryHydrateArtifact({
-                repo: sib.repo,
-                runId: sibRunId,
-                artifactName: `${sib.shortName}-dist`,
-                archiveName: `${sib.shortName}-dist.tar.gz`,
-                targetDir: path.join(parentDir, dirName),
-                expectedManifest: {
+            let ok = false;
+            for (const sibRunId of candidateRunIds) {
+                ok = tryHydrateArtifact({
                     repo: sib.repo,
-                    commitSha: sib.sha,
-                    upstreamMjSha: state.mjSha,
-                    upstreamSiblings: expectedUpstream,
-                    nodeMajor: expectedNodeMajor,
-                },
-            });
+                    runId: sibRunId,
+                    artifactName,
+                    archiveName: `${sib.shortName}-dist.tar.gz`,
+                    targetDir: path.join(parentDir, dirName),
+                    expectedManifest: {
+                        repo: sib.repo,
+                        commitSha: sib.sha,
+                        upstreamMjSha: state.mjSha,
+                        upstreamSiblings: expectedUpstream,
+                        nodeMajor: expectedNodeMajor,
+                    },
+                });
+                if (ok) break;
+            }
             if (ok) hydratedSiblings.push(dirName);
         }
     }
