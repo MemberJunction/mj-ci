@@ -81,8 +81,12 @@ jobs:
           persist-credentials: false
       - name: Every migration since the last release has a PostgreSQL counterpart
         run: |
-          . ./ci/lib/last-release.sh
-          LAST_TAG=$(last_release_tag)
+          if [ -f ./ci/lib/last-release.sh ]; then
+            . ./ci/lib/last-release.sh
+            LAST_TAG=$(last_release_tag)
+          else
+            LAST_TAG=$(git tag --list 'v*' --sort=-v:refname | head -1)
+          fi
           if [ -z "$LAST_TAG" ]; then
             echo "No v* tag yet, so no release to compare against."
             exit 0

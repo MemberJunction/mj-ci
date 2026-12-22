@@ -1,6 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, existsSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -13,6 +14,7 @@ import {
     preferMjResolutions,
     pinLockstepFamilies,
     memberLifecycleFailure,
+    extractAndVerifyArtifact,
 } from '../actions/open-app-setup/mj-next-workspace.mjs';
 
 describe('open-app-setup helpers', () => {
@@ -194,5 +196,43 @@ describe('open-app-setup helpers', () => {
         assert.equal(memberLifecycleFailure('\u001b[31m@mj-biz-apps/caliber-ng prepare: Failed\u001b[0m'), '@mj-biz-apps/caliber-ng (prepare)');
         assert.equal(memberLifecycleFailure('node_modules/.pnpm/esbuild install: Failed'), null);
         assert.equal(memberLifecycleFailure('ERR_PNPM_FETCH_404'), null);
+    });
+
+    it('extractAndVerifyArtifact rejects missing manifest when required and does not pollute targetDir', () => {
+        const root = mkdtempSync(join(tmpdir(), 'mj-ci-extract-'));
+        try {
+            const payload = join(root, 'payload');
+            const target = join(root, 'target');
+            const archive = join(root, 'sib-dist.tar.gz');
+            mkdirSync(join(payload, 'packages', 'core', 'dist'), { recursive: true });
+            writeFileSync(join(payload, 'packages', 'core', 'dist', 'index.js'), 'export default 1;\n');
+            execFileSync('tar', ['-czf', archive, '-C', payload, 'packages']);
+
+            const rejected = extractAndVerifyArtifact({
+                archivePath: archive,
+                sidecarPath: join(root, 'nonexistent-manifest.json'),
+                targetDir: target,
+                expectedManifest: baseManifest,
+                requireManifest: true,
+            });
+            assert.equal(rejected.ok, false);
+            assert.match(rejected.reason, /missing required dist-manifest\.json/);
+            assert.equal(existsSync(join(target, 'packages')), false);
+
+            // With matching manifest sidecar, files are moved into targetDir.
+            const sidecar = join(root, 'dist-manifest.json');
+            writeFileSync(sidecar, JSON.stringify(baseManifest));
+            const accepted = extractAndVerifyArtifact({
+                archivePath: archive,
+                sidecarPath: sidecar,
+                targetDir: target,
+                expectedManifest: baseManifest,
+                requireManifest: true,
+            });
+            assert.equal(accepted.ok, true);
+            assert.equal(existsSync(join(target, 'packages', 'core', 'dist', 'index.js')), true);
+        } finally {
+            rmSync(root, { recursive: true, force: true });
+        }
     });
 });

@@ -119,4 +119,34 @@ describe('workflow and action safety regressions', () => {
         assert.match(text, /RUN_TEST_HARNESSES:\s*\$\{\{\s*inputs\.run_test_harnesses\s*\}\}/);
         assert.match(text, /if \[ "\$RUN_TEST_HARNESSES" = "true" \]; then/);
     });
+
+    it('publish-open-app skips next changeset cleanup when back-merge targets next or next owns a non-EOL line', () => {
+        const text = readFileSync(join(ROOT, 'actions/publish-open-app/action.yml'), 'utf8');
+        assert.match(text, /if \[ "\$BACK_MERGE" = "next" \]; then/);
+        assert.match(text, /l\.branch === "next" && l\.status !== "eol"/);
+    });
+
+    it('open-app-setup passes published-install via env instead of interpolating into run:', () => {
+        const text = readFileSync(join(ROOT, 'actions/open-app-setup/action.yml'), 'utf8');
+        assert.match(text, /PUBLISHED_INSTALL:\s*\$\{\{\s*inputs\.published-install\s*\}\}/);
+        assert.match(text, /run:\s*eval "\$PUBLISHED_INSTALL"/);
+    });
+
+    it('reusable-release-readiness falls back to git tag when ci/lib/last-release.sh is absent', () => {
+        const text = readFileSync(join(ROOT, '.github/workflows/reusable-release-readiness.yml'), 'utf8');
+        assert.match(text, /if \[ -f \.\/ci\/lib\/last-release\.sh \]; then/);
+        assert.match(text, /git tag --list 'v\*' --sort=-v:refname \| head -1/);
+    });
+
+    it('reusable-backport documents that GITHUB_TOKEN does not trigger pull_request runs or push workflow edits', () => {
+        const text = readFileSync(join(ROOT, '.github/workflows/reusable-backport.yml'), 'utf8');
+        assert.match(text, /do not trigger `pull_request` workflow/);
+        assert.match(text, /workflows: write/);
+    });
+
+    it('reusable-version uses persist-credentials: false and --ignore-scripts', () => {
+        const text = readFileSync(join(ROOT, '.github/workflows/reusable-version.yml'), 'utf8');
+        assert.match(text, /persist-credentials:\s*false/);
+        assert.match(text, /pnpm install --frozen-lockfile --ignore-scripts/);
+    });
 });

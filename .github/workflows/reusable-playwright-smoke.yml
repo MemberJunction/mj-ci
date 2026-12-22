@@ -77,7 +77,7 @@ jobs:
 
       - name: Setup Open App workspace
         id: setup
-        uses: MemberJunction/mj-ci/actions/open-app-setup@94a0491da83ecc0705d42778870d91d52e309c90 # v1.0.3
+        uses: MemberJunction/mj-ci/actions/open-app-setup@5f49ba3689918f645923e11d20f96c3cab3b21a1 # v1.0.4
         with:
           node-version: ${{ inputs.node_version }}
           pnpm-version: ${{ inputs.pnpm_version }}
