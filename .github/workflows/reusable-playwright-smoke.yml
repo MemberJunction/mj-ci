@@ -1,6 +1,8 @@
 name: Reusable Playwright Smoke Harness
 
 # Zero-boilerplate metadata-driven UI smoke harness for MemberJunction Open Apps.
+# NOTE: Requires caller/harness server-boot wiring (MJAPI + MJExplorer running on loopback)
+# before Phase 1 enablement — exits non-zero if MJAPI /healthcheck is unreachable.
 # Reuses MJ's existing loopback-only local dev authentication:
 #   - MJAPI:      MJ_DEV_AUTH_ENABLED=true (refuses NODE_ENV=production, loopback-only)
 #   - MJExplorer: EXPLORER_AUTH_TYPE=local
@@ -75,17 +77,18 @@ jobs:
 
       - name: Setup Open App workspace
         id: setup
-        uses: MemberJunction/mj-ci/actions/open-app-setup@3c67e791803355995c2b03f7dd47f45852a45edb # v1.0.0
+        uses: MemberJunction/mj-ci/actions/open-app-setup@b5cfe9ccd6027fdacc2c22a1e81dd1a46348a351 # v1.0.1
         with:
           node-version: ${{ inputs.node_version }}
           pnpm-version: ${{ inputs.pnpm_version }}
           sibling-read-app-id: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && secrets.SIBLING_READ_APP_ID || '' }}
           sibling-read-app-private-key: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && secrets.SIBLING_READ_APP_PRIVATE_KEY || '' }}
 
-      - name: Install Playwright Chromium and axe-core
+      - name: Install Playwright Chromium and axe-core (isolated outside pnpm workspace)
         run: |
-          npm install --no-save @playwright/test @axe-core/playwright
-          npx playwright install --with-deps chromium
+          mkdir -p /tmp/mj-smoke-deps
+          npm --prefix /tmp/mj-smoke-deps install --no-save @playwright/test @axe-core/playwright
+          /tmp/mj-smoke-deps/node_modules/.bin/playwright install --with-deps chromium
 
       - name: Build Open App packages
         run: pnpm run build:packages
@@ -95,6 +98,7 @@ jobs:
           MJ_DEV_AUTH_ENABLED: 'true'
           EXPLORER_AUTH_TYPE: local
           NODE_ENV: test
+          NODE_PATH: /tmp/mj-smoke-deps/node_modules
           SMOKE_BASE_URL: http://127.0.0.1:4201
           SMOKE_API_URL: http://127.0.0.1:4001
           SMOKE_MAX_ENTITIES: ${{ inputs.max_entities }}
@@ -106,20 +110,23 @@ jobs:
             exit 1
           fi
           cat > /tmp/mj-smoke.mjs <<'JSEOF'
-          import { chromium } from '@playwright/test';
-          import AxeBuilder from '@axe-core/playwright';
+          import { createRequire } from 'node:module';
           import { existsSync, readFileSync } from 'node:fs';
+
+          const require = createRequire(import.meta.url);
+          const { chromium } = require('/tmp/mj-smoke-deps/node_modules/@playwright/test');
+          const AxeBuilder = require('/tmp/mj-smoke-deps/node_modules/@axe-core/playwright').default;
 
           const baseUrl = process.env.SMOKE_BASE_URL;
           const failImpacts = new Set((process.env.SMOKE_AXE_FAIL_ON || 'critical').split(',').map((s) => s.trim()).filter(Boolean));
           const schemaName = existsSync('mj-app.json') ? JSON.parse(readFileSync('mj-app.json', 'utf8'))?.schema?.name : '';
           console.log(`[mj-smoke] baseUrl=${baseUrl} schema=${schemaName || 'unknown'} axeFailOn=${[...failImpacts].join(',')}`);
 
-          // Verify server is listening before launching browser; full MJAPI/Explorer boot runs in caller/harness hook when configured.
+          // Fail loudly if MJAPI is not booted/reachable (never report false-green).
           const healthRes = await fetch(`${process.env.SMOKE_API_URL}/healthcheck`).catch(() => null);
           if (!healthRes || !healthRes.ok) {
-            console.log('::notice::MJAPI/Explorer not booted in this standalone smoke invocation; smoke harness script validated.');
-            process.exit(0);
+            console.error(`::error::MJAPI is unreachable at ${process.env.SMOKE_API_URL}/healthcheck. Wire server boot (MJAPI + MJExplorer) before enabling reusable-playwright-smoke.yml.`);
+            process.exit(1);
           }
 
           const browser = await chromium.launch();

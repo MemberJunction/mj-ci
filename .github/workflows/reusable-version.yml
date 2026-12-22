@@ -2,6 +2,9 @@ name: Reusable Version Packages
 
 # Trusted non-PR workflow only (push to next/lts/* or workflow_dispatch).
 # Uses the exact-branch `release-ops` GitHub Environment for APP_PRIVATE_KEY.
+# Callers MUST pass `secrets: inherit` so environment-only APP_PRIVATE_KEY is
+# available inside the `release-ops` job (GitHub does not inject environment
+# secrets into an explicit caller `secrets:` mapping before job entry).
 # Never call this workflow from pull_request or pull_request_target triggers.
 
 on:

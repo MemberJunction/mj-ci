@@ -59,8 +59,12 @@ jobs:
 
       - name: Release-push and UUID comparison guards
         run: |
-          [ -f scripts/check-release-pushes.mjs ] && node scripts/check-release-pushes.mjs || true
-          [ -f scripts/check-uuid-comparisons.mjs ] && node scripts/check-uuid-comparisons.mjs || true
+          if [ -f scripts/check-release-pushes.mjs ]; then
+            node scripts/check-release-pushes.mjs
+          fi
+          if [ -f scripts/check-uuid-comparisons.mjs ]; then
+            node scripts/check-uuid-comparisons.mjs
+          fi
 
       - name: Reject outOfOrder true in mj.config.cjs
         run: |
@@ -79,6 +83,12 @@ jobs:
             echo "::error::MJ_DEV_AUTH_ENABLED must never be enabled in committed deployable configurations."
             exit 1
           fi
+          for dir in k8s helm kubernetes charts; do
+            if [ -d "$dir" ] && grep -rnE 'MJ_DEV_AUTH_ENABLED\s*[:=]\s*['\''"]?(true|1|yes)' "$dir" 2>/dev/null; then
+              echo "::error::MJ_DEV_AUTH_ENABLED must never be enabled in committed ${dir}/ manifests."
+              exit 1
+            fi
+          done
 
   release-seed:
     name: 'repo: release seed'
