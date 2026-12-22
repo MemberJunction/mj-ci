@@ -7,6 +7,11 @@ name: Reusable Backport (Isolated)
 #   - Never references remote-cache write credentials.
 #   - Never checks out the pull request head ref or SHA.
 #   - Uses GITHUB_TOKEN or an optional dedicated low-privilege backport token.
+#   - Note: PRs opened with GITHUB_TOKEN do not trigger `pull_request` workflow
+#     runs at all and cannot push `.github/workflows/**` commits. Callers should
+#     pass a dedicated low-privilege BACKPORT_BOT_TOKEN (`contents: write`,
+#     `pull-requests: write`, `workflows: write`; zero release/tag/publish/merge
+#     permissions) so required checks run automatically on backport PRs.
 
 on:
   workflow_call:

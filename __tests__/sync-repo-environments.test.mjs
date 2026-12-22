@@ -40,7 +40,7 @@ describe('sync-repo-environments', () => {
         assert.ok(actions.some((a) => a.method === 'POST' && a.payload.name === 'lts/6.2'));
     });
 
-    it('removes stale wildcard branch policies when syncing live', () => {
+    it('requests per_page=100 and removes stale wildcard and non-branch policies when syncing live', () => {
         const calls = [];
         const specs = [buildEnvironmentSpecs(['next', 'main', 'lts/6.2'])[0]];
         syncRepoEnvironments('MemberJunction/bizapps-common', specs, {
@@ -50,8 +50,9 @@ describe('sync-repo-environments', () => {
                 if (method === 'GET') {
                     return {
                         branch_policies: [
-                            { id: 1, name: 'next' },
-                            { id: 99, name: 'lts/**' },
+                            { id: 1, name: 'next', type: 'branch' },
+                            { id: 99, name: 'lts/**', type: 'branch' },
+                            { id: 100, name: 'v*', type: 'tag' },
                         ],
                     };
                 }
@@ -59,7 +60,9 @@ describe('sync-repo-environments', () => {
             },
             log: () => {},
         });
+        assert.ok(calls.some((c) => c.method === 'GET' && c.endpoint.includes('?per_page=100')));
         assert.ok(calls.some((c) => c.method === 'DELETE' && c.endpoint.endsWith('/99')));
+        assert.ok(calls.some((c) => c.method === 'DELETE' && c.endpoint.endsWith('/100')));
         assert.ok(!calls.some((c) => c.method === 'POST' && c.body?.name === 'next'));
         assert.ok(calls.some((c) => c.method === 'POST' && c.body?.name === 'lts/6.2'));
     });

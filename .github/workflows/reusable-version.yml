@@ -2,6 +2,9 @@ name: Reusable Version Packages
 
 # Trusted non-PR workflow only (push to next/lts/* or workflow_dispatch).
 # Uses the exact-branch `release-ops` GitHub Environment for APP_PRIVATE_KEY.
+# Callers MUST pass `secrets: inherit` so environment-only APP_PRIVATE_KEY is
+# available inside the `release-ops` job (GitHub does not inject environment
+# secrets into an explicit caller `secrets:` mapping before job entry).
 # Never call this workflow from pull_request or pull_request_target triggers.
 
 on:
@@ -57,6 +60,7 @@ jobs:
           token: ${{ steps.app-token.outputs.token }}
           fetch-depth: 0
           fetch-tags: true
+          persist-credentials: false
 
       - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
         with:
@@ -74,6 +78,13 @@ jobs:
           BRANCH: ${{ github.ref_name }}
         run: |
           set -euo pipefail
+          # Single-branch fallback for newly scaffolded repos (or open-app-template) without release-lines metadata.
+          if [ ! -f .github/scripts/release-lines.mjs ] || [ ! -f release-lines.json ]; then
+            echo "::notice::No release-lines metadata found — using single-branch fallback (base=main, dist_tag=latest)."
+            echo "base=main" >> "$GITHUB_OUTPUT"
+            echo "dist_tag=latest" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           git fetch --no-tags origin next
           LINE=$(node .github/scripts/release-lines.mjs resolve "$BRANCH")
           if [ "$LINE" = "{}" ]; then
@@ -89,7 +100,7 @@ jobs:
 
       - name: Install dependencies
         if: steps.line.outputs.base != ''
-        run: pnpm install --frozen-lockfile
+        run: pnpm install --frozen-lockfile --ignore-scripts
 
       - uses: changesets/action@a45c4d594aa4e2c509dc14a9f2b3b67ba3780d0d # v1.9.0
         id: changesets
