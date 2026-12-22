@@ -1,0 +1,127 @@
+name: Reusable Version Packages
+
+# Trusted non-PR workflow only (push to next/lts/* or workflow_dispatch).
+# Uses the exact-branch `release-ops` GitHub Environment for APP_PRIVATE_KEY.
+# Never call this workflow from pull_request or pull_request_target triggers.
+
+on:
+  workflow_call:
+    inputs:
+      node_version:
+        description: Node.js version to use.
+        required: false
+        type: string
+        default: '24'
+      pnpm_version:
+        description: pnpm version to use.
+        required: false
+        type: string
+        default: '10.33.0'
+      environment:
+        description: Exact-branch GitHub Environment holding release App credentials.
+        required: false
+        type: string
+        default: release-ops
+      app_client_id:
+        description: Release GitHub App client ID (non-secret variable).
+        required: false
+        type: string
+        default: ''
+    secrets:
+      APP_PRIVATE_KEY:
+        description: Release GitHub App private key (stored in exact-branch release-ops environment).
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    name: version
+    if: >-
+      github.event_name != 'pull_request'
+      && github.event_name != 'pull_request_target'
+      && github.repository != 'MemberJunction/open-app-template'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: ${{ inputs.environment }}
+    steps:
+      - uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        id: app-token
+        with:
+          client-id: ${{ inputs.app_client_id || vars.APP_CLIENT_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          token: ${{ steps.app-token.outputs.token }}
+          fetch-depth: 0
+          fetch-tags: true
+
+      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+        with:
+          version: ${{ inputs.pnpm_version }}
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ inputs.node_version }}
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
+
+      - name: Resolve release line
+        id: line
+        env:
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin next
+          LINE=$(node .github/scripts/release-lines.mjs resolve "$BRANCH")
+          if [ "$LINE" = "{}" ]; then
+            echo "::notice::$BRANCH is not a line in release-lines.json on next. Nothing to version."
+            echo "base=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          ROUTE=$(jq -r .releasesThrough <<< "$LINE")
+          if [ "$ROUTE" = "main" ]; then BASE=main; else BASE="$BRANCH"; fi
+          echo "base=$BASE" >> "$GITHUB_OUTPUT"
+          echo "dist_tag=$(jq -r .distTag <<< "$LINE")" >> "$GITHUB_OUTPUT"
+          echo "Line $(jq -r .key <<< "$LINE") ($(jq -r .status <<< "$LINE")): PR into $BASE, dist-tag $(jq -r .distTag <<< "$LINE")"
+
+      - name: Install dependencies
+        if: steps.line.outputs.base != ''
+        run: pnpm install --frozen-lockfile
+
+      - uses: changesets/action@a45c4d594aa4e2c509dc14a9f2b3b67ba3780d0d # v1.9.0
+        id: changesets
+        if: steps.line.outputs.base != ''
+        with:
+          version: pnpm run version:prepare
+          branch: ${{ steps.line.outputs.base }}
+          title: 'chore(release): version packages'
+          commit: 'chore(release): version packages'
+          github-token: ${{ steps.app-token.outputs.token }}
+
+      - name: Clarify publish behavior in PR body
+        if: steps.changesets.outputs.pullRequestNumber != ''
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          PR_NUMBER: ${{ steps.changesets.outputs.pullRequestNumber }}
+          BASE: ${{ steps.line.outputs.base }}
+          DIST_TAG: ${{ steps.line.outputs.dist_tag }}
+        run: |
+          gh pr view "$PR_NUMBER" --json body --jq .body > /tmp/pr-body.md
+          python3 - <<'PYEOF'
+          import os, pathlib
+          p = pathlib.Path("/tmp/pr-body.md")
+          body = p.read_text()
+          wrong = ("publish to npm yourself or [setup this action to publish automatically]"
+                   "(https://github.com/changesets/action#with-publishing)")
+          base, tag = os.environ["BASE"], os.environ["DIST_TAG"]
+          back = ("A follow-up PR then carries the bump back to the line automatically."
+                  if base == "main" else "No back-merge is needed: the bump lands on the line itself.")
+          right = (f"merging THIS pull request publishes. It is based on `{base}`, so the merge is the release: "
+                   f"the push to `{base}` runs publish.yml, which builds cleanly, publishes under npm dist-tag `{tag}`, and tags. {back}")
+          if wrong in body:
+              p.write_text(body.replace(wrong, right))
+          PYEOF
+          gh pr edit "$PR_NUMBER" --body-file /tmp/pr-body.md

@@ -1,0 +1,214 @@
+name: Reusable Validate Changes
+
+on:
+  workflow_call:
+    inputs:
+      node_version:
+        description: Node.js version to use.
+        required: false
+        type: string
+        default: '24'
+      enable_fk_index_check:
+        description: Run FK index coverage check (MC4, promoted from bizapps-common).
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  migration-naming:
+    name: 'migration naming'
+    if: github.event.pull_request.draft == false
+    outputs:
+      has_migrations: ${{ steps.migration_check.outputs.has_migrations }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ inputs.node_version }}
+
+      - name: Resolve merge base
+        id: mb
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          git fetch --no-tags origin "$BASE_REF"
+          echo "tip=$(git rev-parse FETCH_HEAD)" >> "$GITHUB_OUTPUT"
+          echo "sha=$(git merge-base FETCH_HEAD HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Detect migration file changes
+        id: migration_check
+        run: |
+          MIGRATION_FILES=$(git diff --name-only "${{ steps.mb.outputs.sha }}" HEAD | grep -E '^migrations/.*\.sql$' || true)
+          if [ -n "$MIGRATION_FILES" ]; then
+            echo "has_migrations=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_migrations=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Validate migration filenames
+        if: steps.migration_check.outputs.has_migrations == 'true'
+        run: |
+          [ -x ./.github/scripts/validate-migration-filenames.sh ] && ./.github/scripts/validate-migration-filenames.sh
+
+      - name: EntityField Sequence guard
+        run: |
+          if [ -f ./.github/scripts/check-migration-entityfield-sequence.mjs ]; then
+            node ./.github/scripts/check-migration-entityfield-sequence.mjs --self-test
+            node ./.github/scripts/check-migration-entityfield-sequence.mjs "${{ steps.mb.outputs.sha }}" HEAD
+          fi
+
+      - name: No spDeleteUnneededEntityFields in versioned migrations
+        run: |
+          if [ -f ./.github/scripts/check-migration-no-prune.mjs ]; then
+            node ./.github/scripts/check-migration-no-prune.mjs --self-test
+            node ./.github/scripts/check-migration-no-prune.mjs "${{ steps.mb.outputs.sha }}" HEAD
+          fi
+
+      - name: Advisory PostgreSQL counterpart warning
+        if: steps.migration_check.outputs.has_migrations == 'true'
+        env:
+          PG_COUNTERPART_LEVEL: warning
+        run: |
+          [ -x ./.github/scripts/check-pg-counterpart.sh ] && ./.github/scripts/check-pg-counterpart.sh "${{ steps.mb.outputs.sha }}" HEAD || true
+
+  migration-changeset:
+    name: 'migration changeset'
+    if: github.event.pull_request.draft == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+      issues: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Resolve merge base
+        id: mb
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          git fetch --no-tags origin "$BASE_REF"
+          echo "sha=$(git merge-base FETCH_HEAD HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Migrations require a minor or major changeset
+        env:
+          MIGRATION_CHANGESET_EXEMPT: ${{ contains(github.event.pull_request.labels.*.name, 'migration-changeset-exempt') }}
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          if [ -x ./.github/scripts/check-migration-changeset.sh ]; then
+            ./.github/scripts/check-migration-changeset.sh --self-test
+            ./.github/scripts/check-migration-changeset.sh "${{ steps.mb.outputs.sha }}" HEAD
+          fi
+
+  migration-immutability:
+    name: 'migration immutability'
+    if: github.event.pull_request.draft == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: No already-released migration may be edited
+        env:
+          MIGRATION_IMMUTABILITY_EXEMPT: ${{ contains(github.event.pull_request.labels.*.name, 'migration-immutability-exempt') }}
+        run: |
+          if [ -x ./ci/check-migration-immutability.sh ]; then
+            git fetch --no-tags origin main
+            ./ci/check-migration-immutability.sh origin/main
+          fi
+
+  script-references:
+    name: 'script references'
+    if: github.event.pull_request.draft == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify workflow script references exist
+        run: |
+          [ -x ./.github/scripts/check-script-references.sh ] && ./.github/scripts/check-script-references.sh || true
+
+  fk-index-coverage:
+    name: 'FK index coverage (MC4)'
+    if: github.event.pull_request.draft == false && inputs.enable_fk_index_check
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ inputs.node_version }}
+      - name: Check FK index coverage
+        run: |
+          if [ -f ./.github/scripts/check-fk-indexes.mjs ]; then
+            node ./.github/scripts/check-fk-indexes.mjs
+          fi
+
+  parse-migrations:
+    name: 'Parse migrations (T-SQL syntax check)'
+    needs: migration-naming
+    if: github.event.pull_request.draft == false && needs.migration-naming.outputs.has_migrations == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      mssql:
+        image: mcr.microsoft.com/mssql/server:2022-latest
+        env:
+          ACCEPT_EULA: 'Y'
+          MSSQL_SA_PASSWORD: 'yourStrong(!)Password123'
+        ports:
+          - 1433:1433
+        options: >-
+          --health-cmd "/opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P 'yourStrong(!)Password123' -C -Q 'SELECT 1'"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ inputs.node_version }}
+      - name: Install sqlcmd
+        run: |
+          set -o pipefail
+          if ! command -v sqlcmd &> /dev/null && [ ! -x /opt/mssql-tools18/bin/sqlcmd ] && [ ! -x /opt/mssql-tools/bin/sqlcmd ]; then
+            curl -fsSL https://packages.microsoft.com/keys/microsoft.asc | sudo gpg --batch --yes --dearmor -o /usr/share/keyrings/microsoft-prod.gpg
+            curl -fsSL https://packages.microsoft.com/config/ubuntu/$(lsb_release -rs)/prod.list | sudo tee /etc/apt/sources.list.d/mssql-release.list
+            sudo apt-get update -qq
+            sudo ACCEPT_EULA=Y apt-get install -y -qq mssql-tools18 unixodbc-dev
+            echo "/opt/mssql-tools18/bin" >> "$GITHUB_PATH"
+          fi
+      - name: Parse migrations with SQL Server
+        env:
+          DB_HOST: localhost
+          DB_PORT: 1433
+          DB_USERNAME: sa
+          DB_PASSWORD: 'yourStrong(!)Password123'
+        run: |
+          if [ -f ./.github/scripts/parse-migrations.mjs ]; then
+            node ./.github/scripts/parse-migrations.mjs --self-test
+            node ./.github/scripts/parse-migrations.mjs
+          fi

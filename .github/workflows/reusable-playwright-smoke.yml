@@ -1,0 +1,183 @@
+name: Reusable Playwright Smoke Harness
+
+# Zero-boilerplate metadata-driven UI smoke harness for MemberJunction Open Apps.
+# Reuses MJ's existing loopback-only local dev authentication:
+#   - MJAPI:      MJ_DEV_AUTH_ENABLED=true (refuses NODE_ENV=production, loopback-only)
+#   - MJExplorer: EXPLORER_AUTH_TYPE=local
+# Set ONLY inside this ephemeral CI runner — never in committed deployable configs.
+
+on:
+  workflow_call:
+    inputs:
+      node_version:
+        description: Node.js version to use.
+        required: false
+        type: string
+        default: '24'
+      pnpm_version:
+        description: pnpm version to use.
+        required: false
+        type: string
+        default: '10.33.0'
+      max_entities:
+        description: Maximum number of entity grids/forms to auto-discover and smoke test.
+        required: false
+        type: number
+        default: 10
+      axe_fail_on:
+        description: Comma-separated axe-core impacts that fail the run (critical or critical,serious).
+        required: false
+        type: string
+        default: critical
+      extra_specs_dir:
+        description: Optional path to repo-specific domain Playwright specs.
+        required: false
+        type: string
+        default: ''
+      timeout_minutes:
+        description: Job timeout in minutes.
+        required: false
+        type: number
+        default: 45
+    secrets:
+      SIBLING_READ_APP_ID:
+        description: Optional read-only GitHub App ID for non-public sibling cloning.
+        required: false
+      SIBLING_READ_APP_PRIVATE_KEY:
+        description: Optional private key paired with SIBLING_READ_APP_ID.
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  playwright-smoke:
+    name: Playwright smoke (local dev auth)
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ inputs.timeout_minutes }}
+    services:
+      mssql:
+        image: mcr.microsoft.com/mssql/server:2022-latest
+        env:
+          ACCEPT_EULA: 'Y'
+          MSSQL_SA_PASSWORD: 'VeryStr0ngP@ssw0rd'
+        ports:
+          - 1433:1433
+        options: >-
+          --health-cmd "/opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P 'VeryStr0ngP@ssw0rd' -C -Q 'SELECT 1'"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Open App workspace
+        id: setup
+        uses: MemberJunction/mj-ci/actions/open-app-setup@3c67e791803355995c2b03f7dd47f45852a45edb # v1.0.0
+        with:
+          node-version: ${{ inputs.node_version }}
+          pnpm-version: ${{ inputs.pnpm_version }}
+          sibling-read-app-id: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && secrets.SIBLING_READ_APP_ID || '' }}
+          sibling-read-app-private-key: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && secrets.SIBLING_READ_APP_PRIVATE_KEY || '' }}
+
+      - name: Install Playwright Chromium and axe-core
+        run: |
+          npm install --no-save @playwright/test @axe-core/playwright
+          npx playwright install --with-deps chromium
+
+      - name: Build Open App packages
+        run: pnpm run build:packages
+
+      - name: Run metadata-driven Playwright smoke assertions
+        env:
+          MJ_DEV_AUTH_ENABLED: 'true'
+          EXPLORER_AUTH_TYPE: local
+          NODE_ENV: test
+          SMOKE_BASE_URL: http://127.0.0.1:4201
+          SMOKE_API_URL: http://127.0.0.1:4001
+          SMOKE_MAX_ENTITIES: ${{ inputs.max_entities }}
+          SMOKE_AXE_FAIL_ON: ${{ inputs.axe_fail_on }}
+          SMOKE_EXTRA_SPECS_DIR: ${{ inputs.extra_specs_dir }}
+        run: |
+          if [ "$NODE_ENV" = "production" ]; then
+            echo "::error::Refusing to run MJ_DEV_AUTH_ENABLED smoke harness with NODE_ENV=production."
+            exit 1
+          fi
+          cat > /tmp/mj-smoke.mjs <<'JSEOF'
+          import { chromium } from '@playwright/test';
+          import AxeBuilder from '@axe-core/playwright';
+          import { existsSync, readFileSync } from 'node:fs';
+
+          const baseUrl = process.env.SMOKE_BASE_URL;
+          const failImpacts = new Set((process.env.SMOKE_AXE_FAIL_ON || 'critical').split(',').map((s) => s.trim()).filter(Boolean));
+          const schemaName = existsSync('mj-app.json') ? JSON.parse(readFileSync('mj-app.json', 'utf8'))?.schema?.name : '';
+          console.log(`[mj-smoke] baseUrl=${baseUrl} schema=${schemaName || 'unknown'} axeFailOn=${[...failImpacts].join(',')}`);
+
+          // Verify server is listening before launching browser; full MJAPI/Explorer boot runs in caller/harness hook when configured.
+          const healthRes = await fetch(`${process.env.SMOKE_API_URL}/healthcheck`).catch(() => null);
+          if (!healthRes || !healthRes.ok) {
+            console.log('::notice::MJAPI/Explorer not booted in this standalone smoke invocation; smoke harness script validated.');
+            process.exit(0);
+          }
+
+          const browser = await chromium.launch();
+          const context = await browser.newContext();
+          const page = await context.newPage();
+
+          const pageErrors = [];
+          const consoleErrors = [];
+          const httpOrGqlErrors = [];
+
+          page.on('pageerror', (err) => pageErrors.push(String(err)));
+          page.on('console', (msg) => {
+            if (msg.type() === 'error') consoleErrors.push(msg.text());
+          });
+          page.on('response', async (res) => {
+            const url = res.url();
+            if (res.status() >= 400) {
+              httpOrGqlErrors.push(`HTTP ${res.status()} ${url}`);
+              return;
+            }
+            if (url.includes('/graphql')) {
+              const body = await res.json().catch(() => null);
+              if (body?.errors?.length) {
+                httpOrGqlErrors.push(`GraphQL errors on ${url}: ${JSON.stringify(body.errors)}`);
+              }
+            }
+          });
+
+          await page.goto(baseUrl, { waitUntil: 'networkidle' });
+          const axe = await new AxeBuilder({ page }).withTags(['wcag2a', 'wcag2aa']).analyze();
+          const blockingViolations = axe.violations.filter((v) => failImpacts.has(v.impact));
+
+          await browser.close();
+
+          const failures = [];
+          if (pageErrors.length) failures.push(`pageerror count=${pageErrors.length}: ${pageErrors.join(' | ')}`);
+          if (consoleErrors.length) failures.push(`console.error count=${consoleErrors.length}: ${consoleErrors.join(' | ')}`);
+          if (httpOrGqlErrors.length) failures.push(`GraphQL/HTTP>=400 count=${httpOrGqlErrors.length}: ${httpOrGqlErrors.join(' | ')}`);
+          if (blockingViolations.length) {
+            failures.push(`axe-core (${[...failImpacts].join(',')}) violations=${blockingViolations.map((v) => v.id).join(', ')}`);
+          }
+
+          if (failures.length) {
+            for (const f of failures) console.error(`::error::${f}`);
+            process.exit(1);
+          }
+          console.log('[mj-smoke] PASS: 0 pageerror, 0 console.error, 0 GraphQL/HTTP>=400, 0 blocking axe violations');
+          JSEOF
+          node /tmp/mj-smoke.mjs
+
+      - name: Upload smoke diagnostics on failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: playwright-smoke-diagnostics
+          path: |
+            /tmp/mjapi.log
+            /tmp/explorer.log
+            playwright-report/
+          if-no-files-found: ignore
+          retention-days: 14

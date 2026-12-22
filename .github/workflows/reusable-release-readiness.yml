@@ -1,0 +1,137 @@
+name: Reusable Release Readiness
+
+on:
+  workflow_call:
+    inputs:
+      node_version:
+        description: Node.js version to use.
+        required: false
+        type: string
+        default: '24'
+      version_package_path:
+        description: Path to package.json carrying the authoritative release version.
+        required: false
+        type: string
+        default: packages/Entities/package.json
+
+permissions:
+  contents: read
+
+jobs:
+  changesets:
+    name: 'rr: changesets'
+    if: github.event.pull_request.draft == false && github.repository != 'MemberJunction/open-app-template' && (github.base_ref == 'main' || startsWith(github.head_ref, 'changeset-release/'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: No changesets may be pending
+        env:
+          VERSION_PKG: ${{ inputs.version_package_path }}
+        run: |
+          PENDING=$(find .changeset -name "*.md" -not -name "README.md" 2>/dev/null | wc -l | tr -d ' ')
+          if [ "$PENDING" -ne 0 ]; then
+            echo "::error::$PENDING changeset(s) are still pending. A release PR must come from the line's Version Packages PR."
+            find .changeset -name "*.md" -not -name "README.md" | sed 's/^/  /'
+            exit 1
+          fi
+          echo "No pending changesets — releasing $(jq -r .version "$VERSION_PKG")"
+          echo "Releasing **$(jq -r .version "$VERSION_PKG")**" >> "$GITHUB_STEP_SUMMARY"
+
+  minor-bump:
+    name: 'rr: minor bump'
+    if: github.event.pull_request.draft == false && github.repository != 'MemberJunction/open-app-template' && (github.base_ref == 'main' || startsWith(github.head_ref, 'changeset-release/'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+      - name: A release carrying migrations or metadata must be at least a minor
+        run: ./ci/check-bump-level.sh
+
+  metadata-shipped:
+    name: 'rr: metadata shipped'
+    if: github.event.pull_request.draft == false && github.repository != 'MemberJunction/open-app-template' && (github.base_ref == 'main' || startsWith(github.head_ref, 'changeset-release/'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+      - name: Verify metadata changes are shipped in a sync migration
+        run: ./ci/check-metadata-shipped.sh
+
+  pg-counterparts:
+    name: 'rr: pg counterparts'
+    if: github.event.pull_request.draft == false && github.repository != 'MemberJunction/open-app-template' && (github.base_ref == 'main' || startsWith(github.head_ref, 'changeset-release/'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+      - name: Every migration since the last release has a PostgreSQL counterpart
+        run: |
+          . ./ci/lib/last-release.sh
+          LAST_TAG=$(last_release_tag)
+          if [ -z "$LAST_TAG" ]; then
+            echo "No v* tag yet, so no release to compare against."
+            exit 0
+          fi
+          ./.github/scripts/check-pg-counterpart.sh "$LAST_TAG" HEAD
+
+  release-base-current:
+    name: 'rr: release base current'
+    if: github.event.pull_request.draft == false && github.repository != 'MemberJunction/open-app-template' && (github.base_ref == 'main' || startsWith(github.head_ref, 'changeset-release/'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+      - name: Verify release base is current
+        run: ./ci/check-release-base-current.sh
+
+  migration-immutability:
+    name: 'rr: migration immutability'
+    if: github.event.pull_request.draft == false && github.repository != 'MemberJunction/open-app-template' && (github.base_ref == 'main' || startsWith(github.head_ref, 'changeset-release/'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: No already-released migration may be edited
+        env:
+          MIGRATION_IMMUTABILITY_EXEMPT: ${{ contains(github.event.pull_request.labels.*.name, 'migration-immutability-exempt') }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          git fetch --no-tags origin "$BASE_REF"
+          ./ci/check-migration-immutability.sh "origin/$BASE_REF"
+
+  packages-on-npm:
+    name: 'rr: packages on npm'
+    if: github.event.pull_request.draft == false && github.repository != 'MemberJunction/open-app-template' && (github.base_ref == 'main' || startsWith(github.head_ref, 'changeset-release/'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ inputs.node_version }}
+      - name: Every publishable package must already exist on npm
+        run: ./.github/scripts/validate-npm-packages.sh

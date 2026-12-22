@@ -1,0 +1,70 @@
+name: Reusable Backport (Isolated)
+
+# Strictly isolated cherry-pick workflow for merged PRs into `next`.
+# Security contract:
+#   - Never receives the release GitHub App private key.
+#   - Never sets up or saves caches.
+#   - Never references remote-cache write credentials.
+#   - Never checks out the pull request head ref or SHA.
+#   - Uses GITHUB_TOKEN or an optional dedicated low-privilege backport token.
+
+on:
+  workflow_call:
+    inputs:
+      label_pattern:
+        description: Regex matching allowed backport target labels.
+        required: false
+        type: string
+        default: '^backport (lts\/[0-9]+\.[0-9]+)$'
+      merge_commits:
+        description: How backport-action handles merge commits on the source branch.
+        required: false
+        type: string
+        default: skip
+    secrets:
+      BACKPORT_BOT_TOKEN:
+        description: Optional dedicated low-privilege token (zero release/tag/publish/merge permissions).
+        required: false
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  backport:
+    name: Open backport pull request
+    if: >-
+      github.repository_owner == 'MemberJunction'
+      && github.event.pull_request.merged == true
+      && github.event.pull_request.base.ref == 'next'
+      && contains(join(github.event.pull_request.labels.*.name, ','), 'backport lts/')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      # Always checks out the trusted base branch (`next`), never untrusted PR head commits.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/heads/next
+          token: ${{ secrets.BACKPORT_BOT_TOKEN || github.token }}
+          fetch-depth: 0
+
+      - name: Create backport pull requests
+        id: backport
+        uses: korthout/backport-action@8560fb503c275d433c56f05a2f64850093baa9f7 # v4.7.0
+        with:
+          github_token: ${{ secrets.BACKPORT_BOT_TOKEN || github.token }}
+          label_pattern: ${{ inputs.label_pattern }}
+          merge_commits: ${{ inputs.merge_commits }}
+          pull_title: "[${target_branch}] ${pull_title}"
+          pull_description: |-
+            Backport of #${pull_number} to `${target_branch}`, opened automatically by the `backport ${target_branch}` label.
+
+            Every commit carries `(cherry picked from commit …)`, which `lines: on next first` checks against `next`. If you resolve a conflict with a commit of your own, add the `backport-adjusted` label.
+
+      - name: Fail if any backport target did not land
+        if: steps.backport.outputs.was_successful == 'false'
+        env:
+          BY_TARGET: ${{ steps.backport.outputs.was_successful_by_target }}
+        run: |
+          echo "::error::Backport failed for at least one target (${BY_TARGET}). See the comment on the source PR."
+          exit 1

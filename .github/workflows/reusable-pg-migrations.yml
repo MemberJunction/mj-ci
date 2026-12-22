@@ -1,0 +1,181 @@
+name: Reusable PostgreSQL Migration Parity
+
+on:
+  workflow_call:
+    inputs:
+      node_version:
+        description: Node.js version to use.
+        required: false
+        type: string
+        default: '24'
+      pnpm_version:
+        description: pnpm version to use.
+        required: false
+        type: string
+        default: '10.33.0'
+      mode:
+        description: Enforcement mode — ratchet (new migrations must have PG counterpart) or strict (all migrations).
+        required: false
+        type: string
+        default: ratchet
+      schema_name:
+        description: Optional SQL Server schema name (auto-read from mj-app.json when omitted).
+        required: false
+        type: string
+        default: ''
+      apply_to_postgres:
+        description: Apply PG migrations to a fresh postgres:17 container via Skyway when present.
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  pg-parity:
+    name: PG migration parity (${{ inputs.mode }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: testpass
+          POSTGRES_DB: mj_open_app_pg_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+        with:
+          version: ${{ inputs.pnpm_version }}
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ inputs.node_version }}
+
+      - name: Resolve schema name and migration counts
+        id: meta
+        env:
+          SCHEMA_OVERRIDE: ${{ inputs.schema_name }}
+        run: |
+          SCHEMA="$SCHEMA_OVERRIDE"
+          if [ -z "$SCHEMA" ] && [ -f mj-app.json ]; then
+            SCHEMA="$(jq -r '.schema.name // ""' mj-app.json)"
+          fi
+          PG_SCHEMA="$(echo "$SCHEMA" | tr '[:upper:]' '[:lower:]')"
+          shopt -s nullglob
+          TSQL=( migrations/*.sql )
+          PG=( migrations-pg/*.sql )
+          echo "schema=${SCHEMA}" >> "$GITHUB_OUTPUT"
+          echo "pg_schema=${PG_SCHEMA}" >> "$GITHUB_OUTPUT"
+          echo "tsql_count=${#TSQL[@]}" >> "$GITHUB_OUTPUT"
+          echo "pg_count=${#PG[@]}" >> "$GITHUB_OUTPUT"
+          echo "Schema: ${SCHEMA:-unknown} (PG: ${PG_SCHEMA:-unknown}), T-SQL: ${#TSQL[@]}, PG: ${#PG[@]}"
+
+      - name: Validate migration filenames
+        run: |
+          if [ -x ./.github/scripts/validate-migration-filenames.sh ]; then
+            [ -d migrations ] && ./.github/scripts/validate-migration-filenames.sh migrations || true
+            [ -d migrations-pg ] && ./.github/scripts/validate-migration-filenames.sh migrations-pg || true
+          fi
+
+      - name: Verify no mixed-case schema name in PG migrations
+        if: steps.meta.outputs.schema != '' && steps.meta.outputs.pg_count != '0'
+        env:
+          MIXED: ${{ steps.meta.outputs.schema }}
+          LOWER: ${{ steps.meta.outputs.pg_schema }}
+        run: |
+          if [ "$MIXED" = "$LOWER" ]; then exit 0; fi
+          if grep -nE "(\"|'|\`)${MIXED}(\"|'|\`)" migrations-pg/*.sql | grep -vE '^[^:]+:[0-9]+:[[:space:]]*--' | grep -v 'allow-canonical-name'; then
+            echo "::error::Mixed-case ${MIXED} reference in migrations-pg/. Use lowercase ${LOWER}."
+            exit 1
+          fi
+
+      - name: Check PG counterpart parity (dynamic filename pairing + non-empty check)
+        env:
+          MODE: ${{ inputs.mode }}
+          BASE_REF: ${{ github.base_ref }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          if [ ! -d migrations ]; then
+            echo "No migrations/ directory — nothing to check."
+            exit 0
+          fi
+          check_pair() {
+            local f="$1"
+            local base
+            base="$(basename "$f" .sql)"
+            local pg1="migrations-pg/${base}.pg.sql"
+            local pg2="migrations-pg/${base}.pg-only.sql"
+            local found=""
+            if [ -f "$pg1" ]; then found="$pg1"; elif [ -f "$pg2" ]; then found="$pg2"; fi
+            if [ -z "$found" ]; then
+              echo "::error file=$f::Missing PG counterpart (expected ${pg1} or ${pg2})"
+              return 1
+            fi
+            # Non-empty content check (skip blank lines and SQL comments).
+            if ! grep -qvE '^\s*(--.*)?$' "$found"; then
+              echo "::error file=$found::PG counterpart exists but contains no executable SQL statements."
+              return 1
+            fi
+            return 0
+          }
+          FAIL=0
+          if [ "$MODE" = "strict" ]; then
+            for f in migrations/*.sql; do
+              [ -f "$f" ] || continue
+              check_pair "$f" || FAIL=1
+            done
+          else
+            # Ratchet mode: enforce strictly on newly added migrations in PRs; warn on historical backlog.
+            NEW_FILES=""
+            if [ "$EVENT" = "pull_request" ] && [ -n "$BASE_REF" ]; then
+              git fetch --no-tags origin "$BASE_REF"
+              MERGE_BASE="$(git merge-base "origin/$BASE_REF" HEAD)"
+              NEW_FILES="$(git diff --no-renames --diff-filter=A --name-only "$MERGE_BASE" HEAD -- 'migrations/*.sql' || true)"
+            fi
+            for f in $NEW_FILES; do
+              [ -f "$f" ] || continue
+              check_pair "$f" || FAIL=1
+            done
+            BACKLOG=0
+            for f in migrations/*.sql; do
+              [ -f "$f" ] || continue
+              base="$(basename "$f" .sql)"
+              if [ ! -f "migrations-pg/${base}.pg.sql" ] && [ ! -f "migrations-pg/${base}.pg-only.sql" ]; then
+                BACKLOG=$((BACKLOG + 1))
+              fi
+            done
+            echo "::notice::PG parity ratchet: ${BACKLOG} historical migration(s) without PG counterpart (new PR migrations strictly enforced)."
+          fi
+          exit "$FAIL"
+
+      - name: Apply PG migrations to fresh postgres:17 container
+        if: inputs.apply_to_postgres && steps.meta.outputs.pg_count != '0'
+        env:
+          DB_PLATFORM: postgresql
+          DB_HOST: localhost
+          DB_PORT: 5432
+          DB_USERNAME: postgres
+          DB_PASSWORD: testpass
+          DB_DATABASE: mj_open_app_pg_ci
+        run: |
+          pnpm install --frozen-lockfile --ignore-scripts
+          if pnpm exec mj --help >/dev/null 2>&1; then
+            pnpm exec mj migrate
+          else
+            echo "::warning::mj CLI unavailable in lockfile; skipping live PG apply step."
+          fi

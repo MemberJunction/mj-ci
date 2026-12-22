@@ -1,0 +1,113 @@
+name: Reusable Repo Checks
+
+on:
+  workflow_call:
+    inputs:
+      node_version:
+        description: Node.js version to use.
+        required: false
+        type: string
+        default: '24'
+      pnpm_version:
+        description: pnpm version to use.
+        required: false
+        type: string
+        default: '10.33.0'
+      enable_release_seed:
+        description: Run release seed coverage and cadence checks on release PRs.
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  guards:
+    name: 'repo: guards'
+    if: github.event.pull_request.draft == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ inputs.node_version }}
+      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+        with:
+          version: ${{ inputs.pnpm_version }}
+
+      - name: Dependency model check
+        run: |
+          if [ -f ./.github/scripts/check-dependency-model.mjs ]; then
+            node ./.github/scripts/check-dependency-model.mjs --self-test
+            node ./.github/scripts/check-dependency-model.mjs
+          fi
+
+      - name: Script and harness self-tests
+        run: |
+          if compgen -G "scripts/*.spec.mjs" > /dev/null; then
+            node --test scripts/*.spec.mjs
+          fi
+          if compgen -G "packages/*/test-harnesses/*.spec.mjs" > /dev/null || compgen -G "test-harnesses/*.spec.mjs" > /dev/null; then
+            node --test 'packages/*/test-harnesses/*.spec.mjs' 'test-harnesses/*.spec.mjs'
+          fi
+
+      - name: Release-push and UUID comparison guards
+        run: |
+          [ -f scripts/check-release-pushes.mjs ] && node scripts/check-release-pushes.mjs || true
+          [ -f scripts/check-uuid-comparisons.mjs ] && node scripts/check-uuid-comparisons.mjs || true
+
+      - name: Reject outOfOrder true in mj.config.cjs
+        run: |
+          if [ -f mj.config.cjs ] && grep -nE '^\s*[^/]*outOfOrder\s*:\s*true' mj.config.cjs; then
+            echo "::error file=mj.config.cjs::outOfOrder: true breaks release-line migration guarantees; remove it."
+            exit 1
+          fi
+
+      - name: Forbid MJ_DEV_AUTH_ENABLED in committed deployable configs
+        run: |
+          if grep -rnE 'MJ_DEV_AUTH_ENABLED\s*[:=]\s*['\''"]?(true|1|yes)' \
+            --include='Dockerfile*' \
+            --include='docker-compose.prod*' \
+            --include='*.prod.env' \
+            . 2>/dev/null; then
+            echo "::error::MJ_DEV_AUTH_ENABLED must never be enabled in committed deployable configurations."
+            exit 1
+          fi
+
+  release-seed:
+    name: 'repo: release seed'
+    if: >-
+      inputs.enable_release_seed
+      && github.event.pull_request.draft == false
+      && (github.base_ref == 'main' || startsWith(github.head_ref, 'changeset-release/'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ inputs.node_version }}
+      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+        with:
+          version: ${{ inputs.pnpm_version }}
+
+      - name: Release seed coverage and cadence
+        run: |
+          if [ -f scripts/check-release-seed-coverage.spec.mjs ]; then
+            node --test scripts/check-release-seed-coverage.spec.mjs
+            pnpm run check:release-seed
+          fi
+          if [ -f scripts/check-release-seed-cadence.spec.mjs ]; then
+            node --test scripts/check-release-seed-cadence.spec.mjs
+            pnpm run check:seed-cadence
+          fi
