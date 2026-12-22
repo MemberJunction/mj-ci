@@ -244,10 +244,29 @@ runs:
         GH_TOKEN: ${{ steps.app-token.outputs.token }}
         VERSION: ${{ steps.tag.outputs.version }}
         LINE: ${{ inputs.line }}
+        BACK_MERGE: ${{ inputs.back-merge-branch }}
       run: |
         set -euo pipefail
+        if [ "$BACK_MERGE" = "next" ]; then
+          echo "::notice::Skipping next changeset cleanup: back-merge already targets 'next'."
+          exit 0
+        fi
         REPO_URL="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}"
         git fetch --no-tags "$REPO_URL" next:refs/remotes/origin/next
+        # Never prune changesets while `next` still owns a non-EOL release line.
+        if git show origin/next:release-lines.json >/tmp/next-release-lines.json 2>/dev/null; then
+          if node -e '
+            const fs = require("fs");
+            const r = JSON.parse(fs.readFileSync("/tmp/next-release-lines.json", "utf8"));
+            const activeOnNext = Object.values(r.lines || {}).some(
+              (l) => l && l.branch === "next" && l.status !== "eol",
+            );
+            process.exit(activeOnNext ? 0 : 1);
+          '; then
+            echo "::notice::Skipping next changeset cleanup: origin/next:release-lines.json still has a non-EOL line on 'next'."
+            exit 0
+          fi
+        fi
         CONSUMED=()
         while IFS= read -r f; do
           case "$f" in *.md) ;; *) continue ;; esac

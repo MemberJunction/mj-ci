@@ -128,7 +128,9 @@ runs:
     - name: Install committed lockfile (published mode)
       if: steps.mode.outputs.mode == 'published'
       shell: bash
-      run: ${{ inputs.published-install }}
+      env:
+        PUBLISHED_INSTALL: ${{ inputs.published-install }}
+      run: eval "$PUBLISHED_INSTALL"
 
     - name: Mint read-only sibling clone token
       id: sibling-token

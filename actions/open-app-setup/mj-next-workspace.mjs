@@ -17,7 +17,7 @@
 //     so adding/removing any @memberjunction/* dependency misses cleanly instead of restoring a partial tarball.
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -612,7 +612,55 @@ function relink() {
     run('pnpm', ['install', '--no-frozen-lockfile', '--offline', '--ignore-scripts'], { cwd: parentDir });
 }
 
-function tryHydrateArtifact({ repo, runId, artifactName, archiveName, targetDir, expectedManifest }) {
+/**
+ * Extract an artifact tarball into a staging directory, verify `dist-manifest.json` strictly,
+ * and copy into `targetDir` ONLY after verification succeeds (never leaves stale `dist/` behind).
+ * When `requireManifest` is true (all sibling `*-dist` artifacts), a missing manifest fails closed.
+ */
+export function extractAndVerifyArtifact({ archivePath, sidecarPath, targetDir, expectedManifest, requireManifest = false }) {
+    const hasSidecar = Boolean(sidecarPath && existsSync(sidecarPath));
+    if (hasSidecar) {
+        const manifest = readJson(sidecarPath);
+        const check = verifyDistManifest(manifest, expectedManifest);
+        if (!check.ok) {
+            return { ok: false, reason: `strict dist-manifest.json mismatch (${check.reason})` };
+        }
+    }
+
+    const stageDir = path.join(os.tmpdir(), `mj-hydrate-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`);
+    mkdirSync(stageDir, { recursive: true });
+    try {
+        const untar = spawnSync('tar', ['-xzf', archivePath, '-C', stageDir], { stdio: 'inherit' });
+        if (untar.status !== 0) {
+            return { ok: false, reason: `tar extraction exited ${untar.status ?? untar.signal}` };
+        }
+
+        const stagedManifest = path.join(stageDir, 'dist-manifest.json');
+        if (!hasSidecar) {
+            if (!existsSync(stagedManifest)) {
+                if (requireManifest) {
+                    return { ok: false, reason: 'missing required dist-manifest.json' };
+                }
+            } else {
+                const manifest = readJson(stagedManifest);
+                const check = verifyDistManifest(manifest, expectedManifest);
+                if (!check.ok) {
+                    return { ok: false, reason: `extracted dist-manifest.json mismatch (${check.reason})` };
+                }
+            }
+        }
+
+        // Verification passed — atomically copy staged output into targetDir (excluding manifest sidecar).
+        if (existsSync(stagedManifest)) rmSync(stagedManifest, { force: true });
+        mkdirSync(targetDir, { recursive: true });
+        cpSync(stageDir, targetDir, { recursive: true, force: true });
+        return { ok: true };
+    } finally {
+        rmSync(stageDir, { recursive: true, force: true });
+    }
+}
+
+function tryHydrateArtifact({ repo, runId, artifactName, archiveName, targetDir, expectedManifest, requireManifest = false }) {
     if (!runId) return false;
     const downloadDir = path.join(process.env.RUNNER_TEMP || parentDir, `dl-${artifactName}`);
     rmSync(downloadDir, { recursive: true, force: true });
@@ -625,29 +673,16 @@ function tryHydrateArtifact({ repo, runId, artifactName, archiveName, targetDir,
         return false;
     }
 
-    // If dist-manifest.json is present (in download dir or inside archive), enforce strict matching.
-    const sidecarManifest = path.join(downloadDir, 'dist-manifest.json');
-    if (existsSync(sidecarManifest)) {
-        const manifest = readJson(sidecarManifest);
-        const check = verifyDistManifest(manifest, expectedManifest);
-        if (!check.ok) {
-            log(`${repo}: strict dist-manifest.json mismatch (${check.reason}); falling back to source build`);
-            return false;
-        }
-    }
-
-    run('tar', ['-xzf', archive, '-C', targetDir]);
-
-    // Check extracted dist-manifest.json if no sidecar was uploaded.
-    const extractedManifest = path.join(targetDir, 'dist-manifest.json');
-    if (!existsSync(sidecarManifest) && existsSync(extractedManifest)) {
-        const manifest = readJson(extractedManifest);
-        const check = verifyDistManifest(manifest, expectedManifest);
-        if (!check.ok) {
-            log(`${repo}: extracted dist-manifest.json mismatch (${check.reason}); reverting to source build`);
-            rmSync(extractedManifest, { force: true });
-            return false;
-        }
+    const outcome = extractAndVerifyArtifact({
+        archivePath: archive,
+        sidecarPath: path.join(downloadDir, 'dist-manifest.json'),
+        targetDir,
+        expectedManifest,
+        requireManifest,
+    });
+    if (!outcome.ok) {
+        log(`${repo}: rejecting ${artifactName} from run ${runId} (${outcome.reason}); falling back to source build`);
+        return false;
     }
 
     log(`${repo}: hydrated ${artifactName} from run ${runId}`);
@@ -689,6 +724,7 @@ function fetchDist() {
                     artifactName,
                     archiveName: `${sib.shortName}-dist.tar.gz`,
                     targetDir: path.join(parentDir, dirName),
+                    requireManifest: true,
                     expectedManifest: {
                         repo: sib.repo,
                         commitSha: sib.sha,
