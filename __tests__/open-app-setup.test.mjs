@@ -8,6 +8,11 @@ import {
     buildFallbackDistKey,
     formatUpstreamSiblingsMap,
     collectMjClosureHint,
+    dropPlatformBindingPins,
+    dropOlderMajorPins,
+    preferMjResolutions,
+    pinLockstepFamilies,
+    memberLifecycleFailure,
 } from '../actions/open-app-setup/mj-next-workspace.mjs';
 
 describe('open-app-setup helpers', () => {
@@ -101,5 +106,93 @@ describe('open-app-setup helpers', () => {
         } finally {
             rmSync(root, { recursive: true, force: true });
         }
+    });
+
+    it('dropPlatformBindingPins removes platform binary overrides (e.g. @rollup/rollup-linux-x64-gnu)', () => {
+        const overrides = {
+            '@rollup/rollup-linux-x64-gnu': '4.17.2',
+            '@esbuild/linux-x64': '0.24.0',
+            'rollup>esbuild': '0.25.0',
+            rollup: '4.57.0',
+        };
+        const dropped = dropPlatformBindingPins(overrides);
+        assert.deepEqual(dropped.sort(), ['@esbuild/linux-x64', '@rollup/rollup-linux-x64-gnu']);
+        assert.equal('@rollup/rollup-linux-x64-gnu' in overrides, false);
+        assert.equal(overrides['rollup>esbuild'], '0.25.0');
+        assert.equal(overrides.rollup, '4.57.0');
+    });
+
+    it('dropOlderMajorPins keeps only newest major pin (e.g. drops vitest@^3 next to vitest@^4)', () => {
+        const overrides = {
+            'vitest@^3': '3.2.4',
+            'vitest@^4': '4.1.11',
+            '@types/express@^4': '4.17.21',
+            '@types/express@^5': '5.0.1',
+            lodash: '4.17.21',
+        };
+        const dropped = dropOlderMajorPins(overrides);
+        assert.deepEqual(dropped.sort(), ['@types/express@^4', 'vitest@^3']);
+        assert.equal('vitest@^3' in overrides, false);
+        assert.equal(overrides['vitest@^4'], '4.1.11');
+        assert.equal(overrides['@types/express@^5'], '5.0.1');
+        assert.equal(overrides.lodash, '4.17.21');
+    });
+
+    it('preferMjResolutions prefers MJ version when compatible and keeps owner exception when unmet', () => {
+        const overrides = { rollup: '4.62.4', beasties: '0.3.5' };
+        const members = [
+            {
+                Name: 'MJ',
+                Lockfile: {
+                    Resolutions: [
+                        { Name: 'rollup', Version: '4.57.0' },
+                        { Name: 'beasties', Version: '0.4.1' },
+                    ],
+                },
+                Packages: [],
+            },
+            {
+                Name: 'bizapps-common',
+                Packages: [
+                    {
+                        PackageJson: {
+                            name: '@mj-biz-apps/common-ng',
+                            dependencies: { beasties: '0.3.5', rollup: '^4.0.0' },
+                        },
+                    },
+                ],
+            },
+        ];
+        preferMjResolutions(members, overrides, '/nonexistent-test-dir');
+        assert.equal(overrides.rollup, '4.57.0');
+        assert.equal(overrides.beasties, '0.4.1');
+        assert.equal(overrides['@mj-biz-apps/common-ng>beasties'], '0.3.5');
+    });
+
+    it('pinLockstepFamilies pins undeclared sibling family packages matching MJ lockfile version', () => {
+        const overrides = { parse5: '8.0.0' };
+        const members = [
+            {
+                Name: 'MJ',
+                Lockfile: {
+                    Resolutions: [
+                        { Name: 'parse5', Version: '8.0.0' },
+                        { Name: 'parse5-sax-parser', Version: '8.0.0' },
+                        { Name: 'unrelated-pkg', Version: '8.0.0' },
+                    ],
+                },
+                Packages: [],
+            },
+        ];
+        const added = pinLockstepFamilies(members, overrides, '/nonexistent-test-dir');
+        assert.deepEqual(added, ['parse5-sax-parser@8.0.0']);
+        assert.equal(overrides['parse5-sax-parser@^8'], '8.0.0');
+        assert.equal('unrelated-pkg@^8' in overrides, false);
+    });
+
+    it('memberLifecycleFailure identifies member prebuild/prepare failures and ignores node_modules', () => {
+        assert.equal(memberLifecycleFailure('\u001b[31m@mj-biz-apps/caliber-ng prepare: Failed\u001b[0m'), '@mj-biz-apps/caliber-ng (prepare)');
+        assert.equal(memberLifecycleFailure('node_modules/.pnpm/esbuild install: Failed'), null);
+        assert.equal(memberLifecycleFailure('ERR_PNPM_FETCH_404'), null);
     });
 });

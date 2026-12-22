@@ -77,6 +77,13 @@ jobs:
           BRANCH: ${{ github.ref_name }}
         run: |
           set -euo pipefail
+          # Single-branch fallback for newly scaffolded repos (or open-app-template) without release-lines metadata.
+          if [ ! -f .github/scripts/release-lines.mjs ] || [ ! -f release-lines.json ]; then
+            echo "::notice::No release-lines metadata found — using single-branch fallback (base=main, dist_tag=latest)."
+            echo "base=main" >> "$GITHUB_OUTPUT"
+            echo "dist_tag=latest" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           git fetch --no-tags origin next
           LINE=$(node .github/scripts/release-lines.mjs resolve "$BRANCH")
           if [ "$LINE" = "{}" ]; then

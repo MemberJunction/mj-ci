@@ -121,7 +121,7 @@ jobs:
 
       - name: Setup Open App workspace
         id: setup
-        uses: MemberJunction/mj-ci/actions/open-app-setup@b5cfe9ccd6027fdacc2c22a1e81dd1a46348a351 # v1.0.1
+        uses: MemberJunction/mj-ci/actions/open-app-setup@fec7f8bc36a4caea4ff77ff8d40824fcc6bf5676 # v1.0.2
         with:
           node-version: ${{ inputs.node_version }}
           pnpm-version: ${{ inputs.pnpm_version }}
@@ -131,7 +131,7 @@ jobs:
           sibling-read-app-private-key: ${{ github.event.pull_request.head.repo.full_name == github.repository && secrets.SIBLING_READ_APP_PRIVATE_KEY || '' }}
 
       - name: Setup read-only Turbo cache seeds
-        uses: MemberJunction/mj-ci/actions/turbo-cache-setup@b5cfe9ccd6027fdacc2c22a1e81dd1a46348a351 # v1.0.1
+        uses: MemberJunction/mj-ci/actions/turbo-cache-setup@fec7f8bc36a4caea4ff77ff8d40824fcc6bf5676 # v1.0.2
 
       - name: Build packages
         env:
@@ -184,7 +184,7 @@ jobs:
 
       - name: Setup Open App workspace
         id: setup
-        uses: MemberJunction/mj-ci/actions/open-app-setup@b5cfe9ccd6027fdacc2c22a1e81dd1a46348a351 # v1.0.1
+        uses: MemberJunction/mj-ci/actions/open-app-setup@fec7f8bc36a4caea4ff77ff8d40824fcc6bf5676 # v1.0.2
         with:
           node-version: ${{ inputs.node_version }}
           pnpm-version: ${{ inputs.pnpm_version }}
@@ -194,7 +194,7 @@ jobs:
           sibling-read-app-private-key: ${{ secrets.SIBLING_READ_APP_PRIVATE_KEY }}
 
       - name: Setup Turbo cache (remote + read-only GHA seed restore)
-        uses: MemberJunction/mj-ci/actions/turbo-cache-setup@b5cfe9ccd6027fdacc2c22a1e81dd1a46348a351 # v1.0.1
+        uses: MemberJunction/mj-ci/actions/turbo-cache-setup@fec7f8bc36a4caea4ff77ff8d40824fcc6bf5676 # v1.0.2
 
       - name: Build packages
         env:

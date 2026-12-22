@@ -88,8 +88,21 @@ describe('workflow and action safety regressions', () => {
         assert.match(text, /MJAPI is unreachable[\s\S]*?process\.exit\(1\)/);
     });
 
-    it('reusable-repo-checks scans k8s/helm/kubernetes/charts for MJ_DEV_AUTH_ENABLED', () => {
+    it('reusable-repo-checks scans k8s/helm/kubernetes/charts for MJ_DEV_AUTH_ENABLED and runs on non-PR pushes', () => {
         const text = readFileSync(join(ROOT, '.github/workflows/reusable-repo-checks.yml'), 'utf8');
         assert.match(text, /for dir in k8s helm kubernetes charts;/);
+        assert.match(text, /if:\s*github\.event_name != 'pull_request' \|\| github\.event\.pull_request\.draft == false/);
+    });
+
+    it('reusable-version falls back cleanly for single-branch repos without release-lines metadata', () => {
+        const text = readFileSync(join(ROOT, '.github/workflows/reusable-version.yml'), 'utf8');
+        assert.match(text, /if \[ ! -f \.github\/scripts\/release-lines\.mjs \] \|\| \[ ! -f release-lines\.json \]; then/);
+        assert.match(text, /echo "base=main" >> "\$GITHUB_OUTPUT"/);
+        assert.match(text, /echo "dist_tag=latest" >> "\$GITHUB_OUTPUT"/);
+    });
+
+    it('publish-open-app matches both @changesets/cli v2 and v3 New tag output lines', () => {
+        const text = readFileSync(join(ROOT, 'actions/publish-open-app/action.yml'), 'utf8');
+        assert.match(text, /grep -cE '\^ \*\(🦋 \*\)\?New tag:'/);
     });
 });
