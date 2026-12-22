@@ -105,4 +105,18 @@ describe('workflow and action safety regressions', () => {
         const text = readFileSync(join(ROOT, 'actions/publish-open-app/action.yml'), 'utf8');
         assert.match(text, /grep -cE '\^ \*\(🦋 \*\)\?New tag:'/);
     });
+
+    it('open-app-setup switches auto mode to published when release-lines.json has an active line on next', () => {
+        const text = readFileSync(join(ROOT, 'actions/open-app-setup/action.yml'), 'utf8');
+        assert.match(text, /if \[ "\$mode" = next \] && \[ -f release-lines\.json \]; then/);
+        assert.match(text, /l\.branch === "next" && \(l\.status === "open" \|\| l\.status === "lts"\)/);
+        assert.match(text, /mode=published/);
+    });
+
+    it('reusable-repo-checks supports run_test_harnesses boolean input defaulting to true', () => {
+        const text = readFileSync(join(ROOT, '.github/workflows/reusable-repo-checks.yml'), 'utf8');
+        assert.match(text, /run_test_harnesses:[\s\S]*?type:\s*boolean[\s\S]*?default:\s*true/);
+        assert.match(text, /RUN_TEST_HARNESSES:\s*\$\{\{\s*inputs\.run_test_harnesses\s*\}\}/);
+        assert.match(text, /if \[ "\$RUN_TEST_HARNESSES" = "true" \]; then/);
+    });
 });

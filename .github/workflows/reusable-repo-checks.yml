@@ -18,6 +18,11 @@ on:
         required: false
         type: boolean
         default: true
+      run_test_harnesses:
+        description: Run `test-harnesses/*.spec.mjs` specs (set false for repos whose harnesses require node_modules).
+        required: false
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -49,12 +54,16 @@ jobs:
           fi
 
       - name: Script and harness self-tests
+        env:
+          RUN_TEST_HARNESSES: ${{ inputs.run_test_harnesses }}
         run: |
           if compgen -G "scripts/*.spec.mjs" > /dev/null; then
             node --test scripts/*.spec.mjs
           fi
-          if compgen -G "packages/*/test-harnesses/*.spec.mjs" > /dev/null || compgen -G "test-harnesses/*.spec.mjs" > /dev/null; then
-            node --test 'packages/*/test-harnesses/*.spec.mjs' 'test-harnesses/*.spec.mjs'
+          if [ "$RUN_TEST_HARNESSES" = "true" ]; then
+            if compgen -G "packages/*/test-harnesses/*.spec.mjs" > /dev/null || compgen -G "test-harnesses/*.spec.mjs" > /dev/null; then
+              node --test 'packages/*/test-harnesses/*.spec.mjs' 'test-harnesses/*.spec.mjs'
+            fi
           fi
 
       - name: Release-push and UUID comparison guards
