@@ -2,22 +2,30 @@
  * Idempotent GitHub Environment provisioner for MemberJunction Open App repositories.
  *
  * Provisions:
- *   - `ci-cache-write`  (exact branches: next, main, lts/6.1, lts/6.2)
- *   - `release-ops`     (exact branches: next, main, lts/6.1, lts/6.2)
- *   - `npm-publish`     (exact branches: main, lts/6.1, lts/6.2)
+ *   - `ci-cache-write`  (exact branches: next, main, lts/6.1, lts/6.2, lts/6.3)
+ *   - `release-ops`     (exact branches: next, main, lts/6.1, lts/6.2, lts/6.3)
+ *   - `npm-publish`     (exact branches: main, lts/6.1, lts/6.2, lts/6.3)
  *
  * Security invariant: NO wildcard branch patterns (such as `lts/**`) are ever permitted.
  * Any branch name containing `*`, `?`, `[`, or `]` is rejected immediately.
  *
+ * Secret-scoping note: GitHub Actions does NOT inject environment-only secrets into a
+ * `workflow_call` caller's `secrets:` mapping before the reusable job starts.
+ *   - For `reusable-version.yml` (trusted non-PR only): store `APP_PRIVATE_KEY` in `release-ops`
+ *     and call with `secrets: inherit`.
+ *   - For `reusable-build-test.yml`: store `BIZAPPS_TURBO_TOKEN` and `BIZAPPS_TURBO_SIGNATURE_KEY`
+ *     at repo/org level and pass via the exact single-clause `pull_request` guard (while
+ *     `environment: ci-cache-write` continues gating trusted exact branches).
+ *
  * Usage:
  *   node scripts/sync-repo-environments.mjs --repos MemberJunction/bizapps-common,MemberJunction/bizapps-tasks --dry-run
- *   node scripts/sync-repo-environments.mjs --repos MemberJunction/bizapps-common --branches next,main,lts/6.1,lts/6.2
+ *   node scripts/sync-repo-environments.mjs --repos MemberJunction/bizapps-common --branches next,main,lts/6.1,lts/6.2,lts/6.3
  */
 import { execFileSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 
-export const DEFAULT_EXACT_BRANCHES = ['next', 'main', 'lts/6.1', 'lts/6.2'];
-export const DEFAULT_PUBLISH_BRANCHES = ['main', 'lts/6.1', 'lts/6.2'];
+export const DEFAULT_EXACT_BRANCHES = ['next', 'main', 'lts/6.1', 'lts/6.2', 'lts/6.3'];
+export const DEFAULT_PUBLISH_BRANCHES = ['main', 'lts/6.1', 'lts/6.2', 'lts/6.3'];
 
 /** Build canonical environment definitions for a repository. */
 export function buildEnvironmentSpecs(branches = DEFAULT_EXACT_BRANCHES) {
@@ -125,12 +133,16 @@ export function syncRepoEnvironments(repo, specs, options = {}) {
         const policiesEndpoint = `${envEndpoint}/deployment-branch-policies`;
         let existing = [];
         if (!dryRun) {
-            const resp = api('GET', policiesEndpoint);
-            existing = (resp?.branch_policies ?? []).map((p) => ({ id: p.id, name: p.name }));
+            const resp = api('GET', `${policiesEndpoint}?per_page=100`);
+            existing = (resp?.branch_policies ?? []).map((p) => ({
+                id: p.id,
+                name: p.name,
+                type: p.type ?? 'branch',
+            }));
         }
 
         const desiredSet = new Set(spec.branches);
-        const existingNames = new Set(existing.map((p) => p.name));
+        const existingNames = new Set(existing.filter((p) => p.type === 'branch').map((p) => p.name));
 
         for (const branch of spec.branches) {
             if (existingNames.has(branch)) {
@@ -148,14 +160,14 @@ export function syncRepoEnvironments(repo, specs, options = {}) {
         }
 
         for (const stale of existing) {
-            if (!desiredSet.has(stale.name)) {
+            if (stale.type !== 'branch' || !desiredSet.has(stale.name)) {
                 const delEndpoint = `${policiesEndpoint}/${stale.id}`;
                 actions.push({ method: 'DELETE', endpoint: delEndpoint });
                 if (dryRun) {
-                    log(`[dry-run] DELETE ${delEndpoint} (stale pattern '${stale.name}')`);
+                    log(`[dry-run] DELETE ${delEndpoint} (stale policy '${stale.type}:${stale.name}')`);
                 } else {
                     api('DELETE', delEndpoint);
-                    log(`[removed] ${repo}/${spec.name} stale policy '${stale.name}'`);
+                    log(`[removed] ${repo}/${spec.name} stale policy '${stale.type}:${stale.name}'`);
                 }
             }
         }

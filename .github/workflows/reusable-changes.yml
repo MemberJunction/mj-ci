@@ -29,7 +29,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-          persist-credentials: false
 
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -57,7 +56,9 @@ jobs:
       - name: Validate migration filenames
         if: steps.migration_check.outputs.has_migrations == 'true'
         run: |
-          [ -x ./.github/scripts/validate-migration-filenames.sh ] && ./.github/scripts/validate-migration-filenames.sh
+          if [ -x ./.github/scripts/validate-migration-filenames.sh ]; then
+            ./.github/scripts/validate-migration-filenames.sh
+          fi
 
       - name: EntityField Sequence guard
         run: |
@@ -78,7 +79,97 @@ jobs:
         env:
           PG_COUNTERPART_LEVEL: warning
         run: |
-          [ -x ./.github/scripts/check-pg-counterpart.sh ] && ./.github/scripts/check-pg-counterpart.sh "${{ steps.mb.outputs.sha }}" HEAD || true
+          if [ -x ./.github/scripts/check-pg-counterpart.sh ]; then
+            ./.github/scripts/check-pg-counterpart.sh "${{ steps.mb.outputs.sha }}" HEAD || true
+          fi
+
+      - name: Validate migration timestamps are newer than existing (band-aware)
+        if: steps.migration_check.outputs.has_migrations == 'true' && github.base_ref == 'next'
+        env:
+          BASE_TIP: ${{ steps.mb.outputs.tip }}
+          MERGE_BASE: ${{ steps.mb.outputs.sha }}
+        run: |
+          node --input-type=module - <<'EOF'
+          import { execFileSync } from 'node:child_process';
+          import { existsSync, readFileSync } from 'node:fs';
+          import { basename } from 'node:path';
+
+          const tip = process.env.BASE_TIP;
+          const mergeBase = process.env.MERGE_BASE;
+          const git = (args) => execFileSync('git', args, { encoding: 'utf8' });
+
+          const readEdgeSetFromRef = (ref) => {
+            try {
+              const raw = git(['show', `${ref}:release-lines.json`]);
+              return new Set(JSON.parse(raw)?.next?.edgeOnlyMigrations ?? []);
+            } catch {
+              return new Set();
+            }
+          };
+          const readEdgeSetFromHead = () => {
+            if (!existsSync('release-lines.json')) return new Set();
+            return new Set(JSON.parse(readFileSync('release-lines.json', 'utf8'))?.next?.edgeOnlyMigrations ?? []);
+          };
+
+          const tsOf = (name) => /^V(\d{12})/.exec(name)?.[1] ?? null;
+
+          const baseEdge = readEdgeSetFromRef(tip);
+          const headEdge = readEdgeSetFromHead();
+
+          const existingFiles = git(['ls-tree', '-r', '--name-only', tip, '--', 'migrations/'])
+            .split('\n')
+            .map((p) => basename(p.trim()))
+            .filter((f) => f.endsWith('.sql') && tsOf(f));
+
+          const headFiles = new Set(
+            git(['ls-tree', '-r', '--name-only', 'HEAD', '--', 'migrations/'])
+              .split('\n')
+              .map((p) => basename(p.trim()))
+              .filter((f) => f.endsWith('.sql') && tsOf(f)),
+          );
+
+          let maxAll = '0';
+          let maxNonEdge = '0';
+          let minEdge = null;
+          for (const f of existingFiles) {
+            const ts = tsOf(f);
+            if (ts > maxAll) maxAll = ts;
+            if (baseEdge.has(f)) {
+              if (headEdge.has(f) && headFiles.has(f)) {
+                if (minEdge === null || ts < minEdge) minEdge = ts;
+              }
+            } else if (ts > maxNonEdge) {
+              maxNonEdge = ts;
+            }
+          }
+
+          const newFiles = git(['diff', '--no-renames', '--diff-filter=A', '--name-only', mergeBase, 'HEAD', '--', 'migrations/'])
+            .split('\n')
+            .map((p) => p.trim())
+            .filter((p) => p.endsWith('.sql'));
+
+          for (const file of newFiles) {
+            const name = basename(file);
+            const ts = tsOf(name);
+            if (!ts) continue;
+            if (headEdge.has(name)) {
+              if (ts <= maxAll) {
+                console.error(`::error::Edge-only migration ${name} has timestamp (${ts}) <= max existing (${maxAll})`);
+                process.exit(1);
+              }
+            } else {
+              if (ts <= maxNonEdge) {
+                console.error(`::error::Shared migration ${name} has timestamp (${ts}) <= max non-edge existing (${maxNonEdge})`);
+                process.exit(1);
+              }
+              if (minEdge !== null && ts >= minEdge) {
+                console.error(`::error::Shared migration ${name} has timestamp (${ts}) >= min edge-only existing (${minEdge}); stamp it inside (${maxNonEdge}, ${minEdge}) or mark it edge-only in release-lines.json`);
+                process.exit(1);
+              }
+            }
+          }
+          console.log(`All new migration timestamps are valid (maxNonEdge=${maxNonEdge}, minEdge=${minEdge ?? 'none'}, maxAll=${maxAll})`);
+          EOF
 
   migration-changeset:
     name: 'migration changeset'
@@ -93,7 +184,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-          persist-credentials: false
 
       - name: Resolve merge base
         id: mb
@@ -123,7 +213,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-          persist-credentials: false
 
       - name: No already-released migration may be edited
         env:
@@ -145,7 +234,9 @@ jobs:
           persist-credentials: false
       - name: Verify workflow script references exist
         run: |
-          [ -x ./.github/scripts/check-script-references.sh ] && ./.github/scripts/check-script-references.sh || true
+          if [ -x ./.github/scripts/check-script-references.sh ]; then
+            ./.github/scripts/check-script-references.sh
+          fi
 
   fk-index-coverage:
     name: 'FK index coverage (MC4)'

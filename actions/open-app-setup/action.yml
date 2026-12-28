@@ -50,6 +50,9 @@ outputs:
   hydrated-siblings:
     description: Comma-separated list of sibling repos hydrated from *-dist artifacts.
     value: ${{ steps.artifact.outputs.hydrated-siblings }}
+  upstream-siblings-json:
+    description: JSON map of resolved upstream sibling repo (`owner/name`) to 40-char commit SHA.
+    value: ${{ steps.prepare.outputs.upstream-siblings-json }}
 
 runs:
   using: composite
@@ -71,6 +74,15 @@ runs:
             mode=next
           else
             mode=published
+          fi
+          # Honor release-lines.json when an active line (open/lts) lives directly on `next`
+          # so PRs on `next` test the published MJ line via the committed lockfile.
+          # Explicit `inputs.mode: next` bypasses this override (e.g. compat matrix runs).
+          if [ "$mode" = next ] && [ -f release-lines.json ]; then
+            if node -e 'const r = JSON.parse(require("fs").readFileSync("release-lines.json","utf8")); process.exit(Object.values(r.lines || {}).some((l) => l && l.branch === "next" && (l.status === "open" || l.status === "lts")) ? 0 : 1);'; then
+              echo "open-app-setup: release-lines.json has an active line on 'next' — switching auto mode to published"
+              mode=published
+            fi
           fi
         fi
         case "$mode" in
@@ -116,7 +128,9 @@ runs:
     - name: Install committed lockfile (published mode)
       if: steps.mode.outputs.mode == 'published'
       shell: bash
-      run: ${{ inputs.published-install }}
+      env:
+        PUBLISHED_INSTALL: ${{ inputs.published-install }}
+      run: eval "$PUBLISHED_INSTALL"
 
     - name: Mint read-only sibling clone token
       id: sibling-token
@@ -124,10 +138,11 @@ runs:
         steps.mode.outputs.mode == 'next'
         && inputs.sibling-read-app-id != ''
         && inputs.sibling-read-app-private-key != ''
+        && github.event_name != 'pull_request_target'
         && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
       uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
       with:
-        app-id: ${{ inputs.sibling-read-app-id }}
+        client-id: ${{ inputs.sibling-read-app-id }}
         private-key: ${{ inputs.sibling-read-app-private-key }}
         owner: MemberJunction
         permission-contents: read

@@ -27,7 +27,7 @@ Shared reusable GitHub Actions workflows, composite actions, Renovate presets, a
 | `reusable-release-readiness.yml` | `rr: changesets`, `rr: minor bump`, `rr: metadata shipped`, `rr: pg counterparts`, `rr: release base current`, `rr: migration immutability`, and `rr: packages on npm`. |
 | `reusable-version.yml` | Maintains Changesets "Version Packages" PRs inside the exact-branch `release-ops` environment. |
 | `reusable-pg-migrations.yml` | Ratchet-friendly PostgreSQL migration parity & fresh-PG-apply workflow. |
-| `reusable-playwright-smoke.yml` | Zero-boilerplate metadata-driven UI smoke using loopback-only `MJ_DEV_AUTH_ENABLED=true` + `EXPLORER_AUTH_TYPE=local`, asserting zero `pageerror`, zero `console.error`, zero GraphQL/HTTP >=400, and axe-core WCAG 2.1 AA scan. |
+| `reusable-playwright-smoke.yml` | Zero-boilerplate metadata-driven UI smoke using loopback-only `MJ_DEV_AUTH_ENABLED=true` + `EXPLORER_AUTH_TYPE=local`, asserting zero `pageerror`, zero `console.error`, zero GraphQL/HTTP >=400, and axe-core WCAG 2.1 AA scan. *(Requires caller/harness server-boot wiring for MJAPI + Explorer before Phase 1 enablement; fails loudly if unreachable.)* |
 
 ### Security & Governance Scripts (`scripts/`)
 
@@ -47,17 +47,21 @@ Always pin callers to a **full 40-character commit SHA** with a version comment:
 ```yaml
 jobs:
   build:
-    uses: MemberJunction/mj-ci/.github/workflows/reusable-build-test.yml@<40-char-sha> # v1.0.0
+    uses: MemberJunction/mj-ci/.github/workflows/reusable-build-test.yml@<40-char-sha> # v1.0.1
     secrets:
-      turbo_token: ${{ github.event_name != 'pull_request' && secrets.BIZAPPS_TURBO_TOKEN || '' }}
-      turbo_signature_key: ${{ github.event_name != 'pull_request' && secrets.BIZAPPS_TURBO_SIGNATURE_KEY || '' }}
+      BIZAPPS_TURBO_TOKEN: ${{ github.event_name != 'pull_request' && secrets.BIZAPPS_TURBO_TOKEN || '' }}
+      BIZAPPS_TURBO_SIGNATURE_KEY: ${{ github.event_name != 'pull_request' && secrets.BIZAPPS_TURBO_SIGNATURE_KEY || '' }}
 ```
+
+> **Important (`environment:` vs `workflow_call` secrets):** GitHub Actions evaluates a caller's `secrets:` mapping *before* the reusable job enters its `environment:`.
+> - For **`reusable-build-test.yml`**, store `BIZAPPS_TURBO_TOKEN` and `BIZAPPS_TURBO_SIGNATURE_KEY` as **repository/org-level secrets** and pass them with the exact single-clause `pull_request` guard above (`environment: ci-cache-write` still restricts trusted non-PR runs to exact branches).
+> - For **`reusable-version.yml`** (trusted non-PR only — never PR-reachable), store `APP_PRIVATE_KEY` inside the exact-branch `release-ops` environment and call it with `secrets: inherit`.
 
 For npm publishing, keep the `publish` job directly inside the caller's `.github/workflows/publish.yml` with `permissions: { id-token: write, contents: write }` and invoke the composite action so npm OIDC trusted-publisher entries continue to match the caller workflow filename:
 
 ```yaml
 steps:
-  - uses: MemberJunction/mj-ci/actions/publish-open-app@<40-char-sha> # v1.0.0
+  - uses: MemberJunction/mj-ci/actions/publish-open-app@<40-char-sha> # v1.0.1
     with:
       dist-tag: ${{ needs.resolve.outputs.dist_tag }}
       back-merge-branch: ${{ needs.resolve.outputs.back_merge }}
@@ -80,7 +84,7 @@ Never use `secrets: inherit` on any `pull_request`- or `pull_request_target`-rea
 ## Security Model
 
 - **Turbo cache isolation:** BizApps uses a dedicated `BIZAPPS_TURBO_TEAM`, `BIZAPPS_TURBO_TOKEN`, and `BIZAPPS_TURBO_SIGNATURE_KEY` isolated from `MemberJunction/MJ`.
-- **Exact-branch GitHub Environments:** `ci-cache-write`, `release-ops`, and `npm-publish` allow only exact branch names (`next`, `main`, `lts/6.1`, `lts/6.2`, updated on line cut). No `lts/**` wildcards.
+- **Exact-branch GitHub Environments:** `ci-cache-write`, `release-ops`, and `npm-publish` allow only exact branch names (`next`, `main`, `lts/6.1`, `lts/6.2`, `lts/6.3`, updated on line cut). No `lts/**` wildcards.
 - **Credential separation:**
   - `APP_PRIVATE_KEY` is confined strictly to trusted non-PR release workflows inside `release-ops`.
   - `reusable-backport.yml` never receives `APP_PRIVATE_KEY` or Turbo write secrets.

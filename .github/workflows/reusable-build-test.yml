@@ -75,10 +75,10 @@ on:
         default: 60
     secrets:
       BIZAPPS_TURBO_TOKEN:
-        description: BizApps isolated Turbo remote-cache write token (trusted non-PR runs only).
+        description: BizApps isolated Turbo remote-cache write token (repo/org secret passed via single-clause pull_request guard; trusted non-PR runs only).
         required: false
       BIZAPPS_TURBO_SIGNATURE_KEY:
-        description: BizApps isolated Turbo artifact signing key (trusted non-PR runs only).
+        description: BizApps isolated Turbo artifact signing key (repo/org secret passed via single-clause pull_request guard; trusted non-PR runs only).
         required: false
       SIBLING_READ_APP_ID:
         description: Optional read-only GitHub App ID (contents:read, actions:read) for non-public sibling cloning.
@@ -103,19 +103,25 @@ jobs:
 
       - name: Validate repository.url and package files
         run: |
-          [ -x ./.github/scripts/validate-package-repository.sh ] && ./.github/scripts/validate-package-repository.sh || true
-          [ -x ./.github/scripts/validate-package-files.sh ] && ./.github/scripts/validate-package-files.sh || true
+          if [ -x ./.github/scripts/validate-package-repository.sh ]; then
+            ./.github/scripts/validate-package-repository.sh
+          fi
+          if [ -x ./.github/scripts/validate-package-files.sh ]; then
+            ./.github/scripts/validate-package-files.sh
+          fi
 
       - name: CI guard script tests
         run: |
-          [ -x ./.github/scripts/__tests__/validate-package-lock-case.test.sh ] && ./.github/scripts/__tests__/validate-package-lock-case.test.sh || true
+          if [ -x ./.github/scripts/__tests__/validate-package-lock-case.test.sh ]; then
+            ./.github/scripts/__tests__/validate-package-lock-case.test.sh
+          fi
           if compgen -G ".github/scripts/__tests__/*.spec.mjs" > /dev/null; then
             node --test .github/scripts/__tests__/*.spec.mjs
           fi
 
       - name: Setup Open App workspace
         id: setup
-        uses: MemberJunction/mj-ci/actions/open-app-setup@3c67e791803355995c2b03f7dd47f45852a45edb # v1.0.0
+        uses: MemberJunction/mj-ci/actions/open-app-setup@5f49ba3689918f645923e11d20f96c3cab3b21a1 # v1.0.4
         with:
           node-version: ${{ inputs.node_version }}
           pnpm-version: ${{ inputs.pnpm_version }}
@@ -125,7 +131,7 @@ jobs:
           sibling-read-app-private-key: ${{ github.event.pull_request.head.repo.full_name == github.repository && secrets.SIBLING_READ_APP_PRIVATE_KEY || '' }}
 
       - name: Setup read-only Turbo cache seeds
-        uses: MemberJunction/mj-ci/actions/turbo-cache-setup@3c67e791803355995c2b03f7dd47f45852a45edb # v1.0.0
+        uses: MemberJunction/mj-ci/actions/turbo-cache-setup@5f49ba3689918f645923e11d20f96c3cab3b21a1 # v1.0.4
 
       - name: Build packages
         env:
@@ -169,12 +175,16 @@ jobs:
 
       - name: Validate repository.url and package files
         run: |
-          [ -x ./.github/scripts/validate-package-repository.sh ] && ./.github/scripts/validate-package-repository.sh || true
-          [ -x ./.github/scripts/validate-package-files.sh ] && ./.github/scripts/validate-package-files.sh || true
+          if [ -x ./.github/scripts/validate-package-repository.sh ]; then
+            ./.github/scripts/validate-package-repository.sh
+          fi
+          if [ -x ./.github/scripts/validate-package-files.sh ]; then
+            ./.github/scripts/validate-package-files.sh
+          fi
 
       - name: Setup Open App workspace
         id: setup
-        uses: MemberJunction/mj-ci/actions/open-app-setup@3c67e791803355995c2b03f7dd47f45852a45edb # v1.0.0
+        uses: MemberJunction/mj-ci/actions/open-app-setup@5f49ba3689918f645923e11d20f96c3cab3b21a1 # v1.0.4
         with:
           node-version: ${{ inputs.node_version }}
           pnpm-version: ${{ inputs.pnpm_version }}
@@ -184,7 +194,7 @@ jobs:
           sibling-read-app-private-key: ${{ secrets.SIBLING_READ_APP_PRIVATE_KEY }}
 
       - name: Setup Turbo cache (remote + read-only GHA seed restore)
-        uses: MemberJunction/mj-ci/actions/turbo-cache-setup@3c67e791803355995c2b03f7dd47f45852a45edb # v1.0.0
+        uses: MemberJunction/mj-ci/actions/turbo-cache-setup@5f49ba3689918f645923e11d20f96c3cab3b21a1 # v1.0.4
 
       - name: Build packages
         env:
@@ -224,6 +234,7 @@ jobs:
         env:
           CUSTOM_NAME: ${{ inputs.dist_artifact_name }}
           MJ_SHA: ${{ steps.setup.outputs.mj-sha }}
+          UPSTREAM_SIBLINGS_JSON: ${{ steps.setup.outputs.upstream-siblings-json }}
           NODE_MAJOR: ${{ inputs.node_version }}
           PNPM_VERSION: ${{ inputs.pnpm_version }}
         run: |
@@ -234,13 +245,16 @@ jobs:
           rm -rf "$OUT_DIR" && mkdir -p "$OUT_DIR"
           node -e '
             const fs = require("fs");
+            const upstreamSiblings = process.env.UPSTREAM_SIBLINGS_JSON
+              ? JSON.parse(process.env.UPSTREAM_SIBLINGS_JSON)
+              : {};
             const manifest = {
               repo: process.env.GITHUB_REPOSITORY,
               commitSha: process.env.GITHUB_SHA,
               branch: process.env.GITHUB_REF_NAME,
               workflowRunId: process.env.GITHUB_RUN_ID,
               upstreamMjSha: process.env.MJ_SHA || null,
-              upstreamSiblings: {},
+              upstreamSiblings,
               nodeMajor: Number(process.env.NODE_MAJOR),
               pnpmVersion: process.env.PNPM_VERSION,
               builtAt: new Date().toISOString()
@@ -261,7 +275,7 @@ jobs:
 
   build:
     name: build
-    if: always()
+    if: always() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
     needs: [build-pr, build-trusted]
     runs-on: ubuntu-latest
     timeout-minutes: 5

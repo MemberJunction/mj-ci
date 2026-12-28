@@ -23,9 +23,23 @@ export function signatureRequired(turboJsonPath = resolve(process.cwd(), 'turbo.
  * @returns {{ ok: boolean, state: 'inactive' | 'active' | 'misconfigured', summary: string, detail?: string }}
  */
 export function evaluate(env, needsSignature) {
-    const token = (env.TURBO_TOKEN ?? env.BIZAPPS_TURBO_TOKEN ?? '').trim();
-    const team = (env.TURBO_TEAM ?? env.BIZAPPS_TURBO_TEAM ?? '').trim();
-    const key = (env.TURBO_REMOTE_CACHE_SIGNATURE_KEY ?? env.BIZAPPS_TURBO_SIGNATURE_KEY ?? '').trim();
+    const turboToken = (env.TURBO_TOKEN ?? '').trim();
+    const bizappsToken = (env.BIZAPPS_TURBO_TOKEN ?? '').trim();
+    const token = turboToken || bizappsToken;
+    const team = (env.TURBO_TEAM ?? '').trim() || (env.BIZAPPS_TURBO_TEAM ?? '').trim();
+    const key = (env.TURBO_REMOTE_CACHE_SIGNATURE_KEY ?? '').trim() || (env.BIZAPPS_TURBO_SIGNATURE_KEY ?? '').trim();
+    const eventName = (env.GITHUB_EVENT_NAME ?? '').trim();
+
+    if ((turboToken || bizappsToken) && (eventName === 'pull_request' || eventName === 'pull_request_target')) {
+        return {
+            ok: false,
+            state: 'misconfigured',
+            summary: `Turbo remote cache: SECURITY VIOLATION — write token is non-empty on ${eventName}.`,
+            detail:
+                'Remote-cache write credentials (TURBO_TOKEN / BIZAPPS_TURBO_TOKEN) must NEVER be exposed ' +
+                'to pull_request or pull_request_target runs. Gate them with exact single-clause PR guards.',
+        };
+    }
 
     if (!token) {
         return {

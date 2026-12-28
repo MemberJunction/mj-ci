@@ -29,4 +29,12 @@ describe('check-turbo-cache-env', () => {
         assert.equal(v.ok, true);
         assert.equal(v.state, 'active');
     });
+
+    it('fails loudly if TURBO_TOKEN or BIZAPPS_TURBO_TOKEN is non-empty on pull_request or pull_request_target', () => {
+        assert.equal(evaluate({ TURBO_TOKEN: 'tok', TURBO_TEAM: 't', GITHUB_EVENT_NAME: 'pull_request' }, false).ok, false);
+        assert.equal(
+            evaluate({ TURBO_TOKEN: '', BIZAPPS_TURBO_TOKEN: 'tok', BIZAPPS_TURBO_TEAM: 't', GITHUB_EVENT_NAME: 'pull_request_target' }, false).ok,
+            false,
+        );
+    });
 });

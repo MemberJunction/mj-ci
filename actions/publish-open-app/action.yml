@@ -62,8 +62,12 @@ runs:
     - name: Validate lockfile case-sensitivity and package metadata
       shell: bash
       run: |
-        [ -x ./.github/scripts/validate-package-lock-case.sh ] && ./.github/scripts/validate-package-lock-case.sh || true
-        [ -x ./.github/scripts/validate-migration-filenames.sh ] && ./.github/scripts/validate-migration-filenames.sh || true
+        if [ -x ./.github/scripts/validate-package-lock-case.sh ]; then
+          ./.github/scripts/validate-package-lock-case.sh
+        fi
+        if [ -x ./.github/scripts/validate-migration-filenames.sh ]; then
+          ./.github/scripts/validate-migration-filenames.sh
+        fi
 
     - name: Install dependencies (frozen lockfile, clean)
       shell: bash
@@ -72,9 +76,15 @@ runs:
     - name: Validate packages exist on npm and declare repository/files
       shell: bash
       run: |
-        [ -x ./.github/scripts/validate-npm-packages.sh ] && ./.github/scripts/validate-npm-packages.sh || true
-        [ -x ./.github/scripts/validate-package-repository.sh ] && ./.github/scripts/validate-package-repository.sh || true
-        [ -x ./.github/scripts/validate-package-files.sh ] && ./.github/scripts/validate-package-files.sh || true
+        if [ -x ./.github/scripts/validate-npm-packages.sh ]; then
+          ./.github/scripts/validate-npm-packages.sh
+        fi
+        if [ -x ./.github/scripts/validate-package-repository.sh ]; then
+          ./.github/scripts/validate-package-repository.sh
+        fi
+        if [ -x ./.github/scripts/validate-package-files.sh ]; then
+          ./.github/scripts/validate-package-files.sh
+        fi
 
     - name: Refuse to publish with pending changesets
       shell: bash
@@ -114,7 +124,8 @@ runs:
       run: |
         set -o pipefail
         pnpm exec changeset publish --tag "$DIST_TAG" 2>&1 | tee /tmp/publish.log
-        PUBLISHED=$(grep -c '^ *🦋 *New tag:' /tmp/publish.log || true)
+        # Matches both @changesets/cli v2 ("  🦋  New tag:") and v3 ("New tag:").
+        PUBLISHED=$(grep -cE '^ *(🦋 *)?New tag:' /tmp/publish.log || true)
         echo "count=$PUBLISHED" >> "$GITHUB_OUTPUT"
         echo "Packages published: $PUBLISHED"
 
@@ -191,6 +202,18 @@ runs:
         client-id: ${{ inputs.release-app-client-id }}
         private-key: ${{ inputs.release-app-private-key }}
 
+    - name: Fail if post-publish App token is missing after releasing packages
+      if: >-
+        steps.tag.outputs.released == 'true'
+        && steps.app-token.outputs.token == ''
+      shell: bash
+      env:
+        VERSION: ${{ steps.tag.outputs.version }}
+        BACK_MERGE: ${{ inputs.back-merge-branch }}
+      run: |
+        echo "::error::$VERSION was published to npm, but release-app-client-id / release-app-private-key did not mint a token (back-merge target: '${BACK_MERGE:-none}'). Back-merge and next changeset cleanup MUST NOT be skipped silently."
+        exit 1
+
     - name: Open and merge release back-merge PR
       if: >-
         steps.tag.outputs.released == 'true'
@@ -221,10 +244,29 @@ runs:
         GH_TOKEN: ${{ steps.app-token.outputs.token }}
         VERSION: ${{ steps.tag.outputs.version }}
         LINE: ${{ inputs.line }}
+        BACK_MERGE: ${{ inputs.back-merge-branch }}
       run: |
         set -euo pipefail
+        if [ "$BACK_MERGE" = "next" ]; then
+          echo "::notice::Skipping next changeset cleanup: back-merge already targets 'next'."
+          exit 0
+        fi
         REPO_URL="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}"
         git fetch --no-tags "$REPO_URL" next:refs/remotes/origin/next
+        # Never prune changesets while `next` still owns a non-EOL release line.
+        if git show origin/next:release-lines.json >/tmp/next-release-lines.json 2>/dev/null; then
+          if node -e '
+            const fs = require("fs");
+            const r = JSON.parse(fs.readFileSync("/tmp/next-release-lines.json", "utf8"));
+            const activeOnNext = Object.values(r.lines || {}).some(
+              (l) => l && l.branch === "next" && l.status !== "eol",
+            );
+            process.exit(activeOnNext ? 0 : 1);
+          '; then
+            echo "::notice::Skipping next changeset cleanup: origin/next:release-lines.json still has a non-EOL line on 'next'."
+            exit 0
+          fi
+        fi
         CONSUMED=()
         while IFS= read -r f; do
           case "$f" in *.md) ;; *) continue ;; esac
