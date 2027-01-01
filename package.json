@@ -15,7 +15,8 @@
     "check:inner-pins": "node scripts/check-inner-action-pins.mjs",
     "check:turbo-coverage": "node scripts/check-turbo-cache-coverage.mjs",
     "check:app-key-isolation": "node scripts/check-app-key-isolation.mjs",
+    "check:user-notifications-guard": "node scripts/check-user-notifications-direct-write.mjs",
     "test:unit": "node --test __tests__/*.test.mjs",
-    "test": "npm run check:inner-pins && npm run check:turbo-coverage && npm run check:app-key-isolation && npm run test:unit"
+    "test": "npm run check:inner-pins && npm run check:turbo-coverage && npm run check:app-key-isolation && npm run check:user-notifications-guard && npm run test:unit"
   }
 }

@@ -9,7 +9,9 @@ import {
 describe('check-app-key-isolation', () => {
     it('flags APP_PRIVATE_KEY in backport, open-app-setup, and PR workflows', () => {
         assert.equal(findAppKeyViolations('.github/workflows/reusable-backport.yml', 'private-key: ${{ secrets.APP_PRIVATE_KEY }}').length, 1);
+        assert.equal(findAppKeyViolations('.github/workflows/reusable-user-notifications-guard.yml', 'K: ${{ secrets.APP_PRIVATE_KEY }}').length, 1);
         assert.equal(findAppKeyViolations('actions/open-app-setup/action.yml', '# never use APP_PRIVATE_KEY').length, 1);
+        assert.equal(findAppKeyViolations('actions/user-notifications-direct-write-guard/action.yml', '# never use APP_PRIVATE_KEY').length, 1);
         assert.equal(
             findAppKeyViolations('.github/workflows/pr.yml', 'on:\n  pull_request:\njobs:\n  x:\n    env:\n      K: ${{ secrets.APP_PRIVATE_KEY }}').length,
             1,
