@@ -47,9 +47,10 @@ export function findAppKeyViolations(relPath, text) {
     const isBackport = /backport/i.test(normalized);
     const isOpenAppSetup = normalized.includes('actions/open-app-setup/');
     const isTurboCacheSetup = normalized.includes('actions/turbo-cache-setup/');
+    const isNotificationGuard = normalized.includes('actions/user-notifications-direct-write-guard/');
     const isWorkflow = normalized.includes('.github/workflows/') && /\.ya?ml$/.test(normalized);
 
-    let mustExclude = isBackport || isOpenAppSetup || isTurboCacheSetup;
+    let mustExclude = isBackport || isOpenAppSetup || isTurboCacheSetup || isNotificationGuard;
     if (isWorkflow && !mustExclude) {
         const triggers = pullRequestTriggers(text);
         if (triggers.has('pull_request') || triggers.has('pull_request_target')) {
@@ -57,7 +58,7 @@ export function findAppKeyViolations(relPath, text) {
         }
         // Reusable workflows that are NOT explicitly release/publish workflows must not accept APP_PRIVATE_KEY
         if (
-            /reusable-(build-test|changes|caret-pins|repo-checks|release-lines-gates|release-readiness|pg-migrations|playwright-smoke)/i.test(
+            /reusable-(build-test|changes|caret-pins|repo-checks|release-lines-gates|release-readiness|pg-migrations|playwright-smoke|user-notifications-guard)/i.test(
                 normalized,
             )
         ) {
@@ -104,7 +105,12 @@ export function checkRepo(root = REPO_ROOT) {
     const violations = [];
     let filesChecked = 0;
 
-    for (const subdir of ['.github/workflows', 'actions/open-app-setup', 'actions/turbo-cache-setup']) {
+    for (const subdir of [
+        '.github/workflows',
+        'actions/open-app-setup',
+        'actions/turbo-cache-setup',
+        'actions/user-notifications-direct-write-guard',
+    ]) {
         for (const full of walkFiles(resolve(root, subdir))) {
             const rel = relative(root, full);
             const text = readFileSync(full, 'utf8');

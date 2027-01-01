@@ -1,0 +1,46 @@
+name: MJ User Notifications Direct-Write Guard
+description: >-
+  Static CI guard blocking direct GetEntityObject / NewEntity writes to 'MJ: User Notifications'
+  outside @memberjunction/notifications and test / test-cleanup helpers.
+
+inputs:
+  path:
+    description: Repository-relative directory to scan.
+    required: false
+    default: '.'
+  allow-paths:
+    description: >-
+      Optional comma- or newline-separated repo-relative paths, directory prefixes, or globs
+      to allowlist in addition to @memberjunction/notifications and test / test-cleanup helpers.
+    required: false
+    default: ''
+  extensions:
+    description: Comma-separated file extensions to scan.
+    required: false
+    default: '.ts,.tsx,.mts,.cts,.js,.jsx,.mjs,.cjs'
+  exclude-tests:
+    description: Whether to exclude test files and test cleanup helpers by default ('true' or 'false').
+    required: false
+    default: 'true'
+
+outputs:
+  files-checked:
+    description: Number of non-allowlisted source files scanned.
+    value: ${{ steps.guard.outputs.files-checked }}
+  violations:
+    description: Number of direct-write violations detected.
+    value: ${{ steps.guard.outputs.violations }}
+
+runs:
+  using: composite
+  steps:
+    - name: Check for direct MJ: User Notifications entity writes
+      id: guard
+      shell: bash
+      env:
+        SCAN_PATH: ${{ inputs.path }}
+        NOTIFICATION_GUARD_ALLOW_PATHS: ${{ inputs.allow-paths }}
+        NOTIFICATION_GUARD_EXTENSIONS: ${{ inputs.extensions }}
+        NOTIFICATION_GUARD_EXCLUDE_TESTS: ${{ inputs.exclude-tests }}
+      run: |
+        node "$GITHUB_ACTION_PATH/../../scripts/check-user-notifications-direct-write.mjs" --root "$SCAN_PATH"
